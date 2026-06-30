@@ -44,14 +44,19 @@ cargo test --workspace
 
 ### 2.3 常用本地命令
 
+更完整的运行、停止、构建、测试命令速查，请看：[report/本地开发与常用命令.md](report/本地开发与常用命令.md)。
+
 前端：
 
 ```bash
 pnpm -C apps run dev
-pnpm -C apps run test
-pnpm -C apps run test:ui
+pnpm -C apps run dev:desktop
 pnpm -C apps run build
-pnpm -C apps run check
+pnpm -C apps run build:desktop
+pnpm -C apps run lint
+pnpm -C apps run test:runtime
+pnpm -C apps run test:navigation
+pnpm -C apps run test:e2e
 ```
 
 Rust：
@@ -123,9 +128,8 @@ pwsh -NoLogo -NoProfile -File scripts/rebuild.ps1 -Bundle nsis -CleanDist -Porta
 前端改动：
 
 ```bash
-pnpm -C apps run test
 pnpm -C apps run build
-pnpm -C apps run test:ui
+pnpm -C apps run test:runtime
 ```
 
 Rust / 服务端改动：
