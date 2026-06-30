@@ -13,14 +13,21 @@ export interface RequestLog {
   method: string;
   requestType: string;
   gatewayMode: string;
+  routeStrategy: string;
+  routeSource: string;
   path: string;
+  clientModel: string;
   model: string;
+  modelSource: string;
   upstreamModel: string;
   actualSourceKind: string;
   actualSourceId: string;
+  clientReasoningEffort: string;
   reasoningEffort: string;
+  reasoningSource: string;
   serviceTier: string;
   effectiveServiceTier: string;
+  serviceTierSource: string;
   responseAdapter: string;
   canonicalSource: string;
   sizeRejectStage: string;
@@ -54,6 +61,10 @@ export interface RequestLogFilterSummary {
   errorCount: number;
   totalTokens: number;
   totalCostUsd: number;
+}
+
+export interface RequestLogListWithSummaryResult extends RequestLogListResult {
+  summary: RequestLogFilterSummary;
 }
 
 export interface RequestLogTodaySummary {

@@ -110,6 +110,12 @@ test("createWebCommandMap 为账号预热命令提供 Web RPC 映射", () => {
   });
 });
 
+test("createWebCommandMap 为批量账号排序提供 Web RPC 映射", () => {
+  assert.deepEqual(commandMap.service_account_update_sorts, {
+    rpcMethod: "account/updateSorts",
+  });
+});
+
 test("createWebCommandMap 为 Codex profile 管理提供 Web RPC 映射", () => {
   assert.deepEqual(commandMap.service_codex_profile_get, {
     rpcMethod: "codexProfile/get",
@@ -168,8 +174,13 @@ test("createWebCommandMap 为普通用户仪表盘汇总提供 Web RPC 映射", 
   assert.equal(summary.rpcMethod, "dashboard/memberSummary");
   assert.ok(summary.mapParams);
   assert.deepEqual(
-    summary.mapParams({ user_id: "usr-1", day_start_ts: 100, day_end_ts: 200 }),
-    { userId: "usr-1", dayStartTs: 100, dayEndTs: 200 },
+    summary.mapParams({
+      user_id: "usr-1",
+      day_start_ts: 100,
+      day_end_ts: 200,
+      include_details: false,
+    }),
+    { userId: "usr-1", dayStartTs: 100, dayEndTs: 200, includeDetails: false },
   );
 });
 

@@ -94,6 +94,7 @@ impl ResponsesFromAnthropicSseReader {
                 Ok(UpstreamSseFramePumpItem::Frame(frame)) => {
                     self.last_upstream_activity = Instant::now();
                     self.saw_upstream_frame = true;
+                    mark_first_response_ms_on_usage(&self.usage_collector, self.request_started_at);
                     let mapped = self.process_sse_frame(&frame);
                     if !mapped.is_empty() {
                         mark_first_response_ms_on_usage(
@@ -221,21 +222,38 @@ impl ResponsesFromAnthropicSseReader {
     }
 
     fn capture_usage(&mut self, usage: &Map<String, Value>) {
-        if let Some(value) = usage.get("input_tokens").and_then(Value::as_i64) {
+        if let Some(value) = usage_i64(usage, &["input_tokens", "prompt_tokens"]) {
             self.state.input_tokens = value;
         }
-        if let Some(value) = usage.get("cache_read_input_tokens").and_then(Value::as_i64) {
+        if let Some(value) = usage_i64(
+            usage,
+            &[
+                "cache_read_input_tokens",
+                "cached_input_tokens",
+                "input_tokens_details.cached_tokens",
+                "prompt_tokens_details.cached_tokens",
+            ],
+        ) {
             self.state.cached_input_tokens = value;
         }
-        if let Some(value) = usage.get("output_tokens").and_then(Value::as_i64) {
+        if let Some(value) = usage_i64(usage, &["output_tokens", "completion_tokens"]) {
             self.state.output_tokens = value;
         }
-        if let Some(value) = usage.get("reasoning_output_tokens").and_then(Value::as_i64) {
+        if let Some(value) = usage_i64(
+            usage,
+            &[
+                "reasoning_output_tokens",
+                "output_tokens_details.reasoning_tokens",
+                "completion_tokens_details.reasoning_tokens",
+            ],
+        ) {
             self.state.reasoning_output_tokens = value;
         }
-        self.state.total_tokens = Some(
-            self.state.input_tokens + self.state.cached_input_tokens + self.state.output_tokens,
-        );
+        self.state.total_tokens = usage_i64(usage, &["total_tokens"]).or_else(|| {
+            Some(
+                self.state.input_tokens + self.state.cached_input_tokens + self.state.output_tokens,
+            )
+        });
     }
 
     fn start_content_block(&mut self, block: &Map<String, Value>) {
@@ -574,77 +592,33 @@ fn append_sse_event(buffer: &mut String, event: &str, payload: &Value) {
     buffer.push_str("\n\n");
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::{Cursor, Read};
-
-    #[test]
-    fn anthropic_text_sse_maps_to_responses_sse() {
-        let upstream = concat!(
-            "event: message_start\n",
-            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"deepseek/deepseek-v4-pro\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n",
-            "event: content_block_start\n",
-            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
-            "event: content_block_delta\n",
-            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n",
-            "event: message_delta\n",
-            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
-            "event: message_stop\n",
-            "data: {\"type\":\"message_stop\"}\n\n",
-        );
-        let usage_collector = Arc::new(Mutex::new(UpstreamResponseUsage::default()));
-        let mut reader = ResponsesFromAnthropicSseReader::from_reader(
-            Cursor::new(upstream.as_bytes().to_vec()),
-            Arc::clone(&usage_collector),
-            Some("fallback-model"),
-            Instant::now(),
-        );
-        let mut out = String::new();
-
-        reader.read_to_string(&mut out).expect("read mapped stream");
-
-        assert!(out.contains("event: response.created"));
-        assert!(out.contains("event: response.output_text.delta"));
-        assert!(out.contains("\"delta\":\"hello\""));
-        assert!(out.contains("event: response.completed"));
-        assert!(out.contains("\"model\":\"deepseek/deepseek-v4-pro\""));
-        let usage = usage_collector.lock().expect("usage lock").clone();
-        assert_eq!(usage.input_tokens, Some(3));
-        assert_eq!(usage.output_tokens, Some(2));
-        assert_eq!(usage.output_text.as_deref(), Some("hello"));
+fn usage_i64(usage: &Map<String, Value>, paths: &[&str]) -> Option<i64> {
+    for path in paths {
+        let mut current: Option<&Value> = None;
+        let mut found = true;
+        for (index, segment) in path.split('.').enumerate() {
+            current = if index == 0 {
+                usage.get(segment)
+            } else {
+                current
+                    .and_then(Value::as_object)
+                    .and_then(|object| object.get(segment))
+            };
+            if current.is_none() {
+                found = false;
+                break;
+            }
+        }
+        if !found {
+            continue;
+        }
+        if let Some(value) = current.and_then(Value::as_i64) {
+            return Some(value);
+        }
     }
-
-    #[test]
-    fn anthropic_tool_use_sse_is_in_completed_responses_output() {
-        let upstream = concat!(
-            "event: message_start\n",
-            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_tool\",\"model\":\"deepseek-v4-pro\",\"usage\":{\"input_tokens\":4}}}\n\n",
-            "event: content_block_start\n",
-            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read_file\",\"input\":{}}}\n\n",
-            "event: content_block_delta\n",
-            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"/tmp/a\\\"}\"}}\n\n",
-            "event: content_block_stop\n",
-            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
-            "event: message_stop\n",
-            "data: {\"type\":\"message_stop\"}\n\n",
-        );
-        let usage_collector = Arc::new(Mutex::new(UpstreamResponseUsage::default()));
-        let mut reader = ResponsesFromAnthropicSseReader::from_reader(
-            Cursor::new(upstream.as_bytes().to_vec()),
-            usage_collector,
-            Some("fallback-model"),
-            Instant::now(),
-        );
-        let mut out = String::new();
-
-        reader.read_to_string(&mut out).expect("read mapped stream");
-
-        assert!(out.contains("event: response.output_item.done"));
-        assert!(out.contains("\"type\":\"function_call\""));
-        assert!(out.contains("\"name\":\"read_file\""));
-        assert!(out.contains("\"output\":["));
-        assert!(out.contains("\"id\":\"toolu_1\""));
-        assert!(out.contains("\"arguments\":\"{\\\"path\\\":\\\"/tmp/a\\\"}\""));
-    }
+    None
 }
+
+#[cfg(test)]
+#[path = "responses_from_anthropic_tests.rs"]
+mod tests;

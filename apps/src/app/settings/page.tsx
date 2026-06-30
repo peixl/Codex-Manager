@@ -5,6 +5,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTheme } from "next-themes";
 import { toast } from "sonner";
 import { appClient } from "@/lib/api/app-client";
+import { accountClient } from "@/lib/api/account-client";
 import type {
   UpdateCheckResult,
   UpdatePrepareResult,
@@ -301,10 +302,6 @@ function AdminSettingsPage() {
   const [modelForwardRuleRowsDraft, setModelForwardRuleRowsDraft] = useState<
     ReturnType<typeof parseModelForwardRules> | null
   >(null);
-  const [
-    compactModelForwardRuleRowsDraft,
-    setCompactModelForwardRuleRowsDraft,
-  ] = useState<ReturnType<typeof parseModelForwardRules> | null>(null);
   const [lastUpdateCheck, setLastUpdateCheck] =
     useState<UpdateCheckResult | null>(null);
   const [updateDialogCheck, setUpdateDialogCheck] =
@@ -395,10 +392,6 @@ function AdminSettingsPage() {
   const modelForwardRuleRows = ensureModelForwardRuleRows(
     modelForwardRuleRowsDraft ??
       parseModelForwardRules(snapshot?.modelForwardRules || ""),
-  );
-  const compactModelForwardRuleRows = ensureModelForwardRuleRows(
-    compactModelForwardRuleRowsDraft ??
-      parseModelForwardRules(snapshot?.compactModelForwardRules || ""),
   );
   usePageTransitionReady(
     "/settings/",
@@ -756,37 +749,6 @@ function AdminSettingsPage() {
       .then(() => setModelForwardRuleRowsDraft(null))
       .catch(() => undefined);
   };
-  const updateCompactModelForwardRuleRows = (
-    updater: (rows: ReturnType<typeof parseModelForwardRules>) => ReturnType<
-      typeof parseModelForwardRules
-    >,
-  ) => {
-    const sourceRows =
-      compactModelForwardRuleRowsDraft ??
-      parseModelForwardRules(snapshot?.compactModelForwardRules || "");
-    setCompactModelForwardRuleRowsDraft(
-      updater(ensureModelForwardRuleRows(sourceRows)),
-    );
-  };
-  const commitCompactModelForwardRulesDraft = () => {
-    if (compactModelForwardRuleRowsDraft == null) return;
-    const nextSerialized = serializeModelForwardRules(
-      compactModelForwardRuleRowsDraft,
-    );
-    if (
-      nextSerialized.trim() ===
-      (snapshot?.compactModelForwardRules || "").trim()
-    ) {
-      setCompactModelForwardRuleRowsDraft(null);
-      return;
-    }
-    void updateSettings
-      .mutateAsync({
-        compactModelForwardRules: nextSerialized,
-      })
-      .then(() => setCompactModelForwardRuleRowsDraft(null))
-      .catch(() => undefined);
-  };
   const transportInputValues = {
     sseKeepaliveIntervalMs:
       transportDraft.sseKeepaliveIntervalMs ??
@@ -1061,6 +1023,25 @@ function AdminSettingsPage() {
    * # 返回
    * 返回函数执行结果
    */
+  const handleModelCatalogAutoRemoteFetchChange = (checked: boolean) => {
+    void updateSettings
+      .mutateAsync({ modelCatalogAutoRemoteFetch: checked })
+      .then(async () => {
+        if (!checked) return;
+        try {
+          const catalog = await accountClient.listManagedModels(false);
+          queryClient.setQueryData(["managed-model-catalog"], catalog);
+          await Promise.all([
+            queryClient.invalidateQueries({ queryKey: ["managed-model-catalog"] }),
+            queryClient.invalidateQueries({ queryKey: ["startup-snapshot"] }),
+            queryClient.invalidateQueries({ queryKey: ["apikey-models"] }),
+          ]);
+        } catch (error) {
+          toast.error(`${t("刷新模型失败")}: ${getAppErrorMessage(error)}`);
+        }
+      })
+      .catch(() => undefined);
+  };
   const saveTransportField = (
     key:
       | "sseKeepaliveIntervalMs"
@@ -1454,6 +1435,7 @@ function AdminSettingsPage() {
             t={t}
             snapshot={snapshot}
             updateSettings={updateSettings}
+            onModelCatalogAutoRemoteFetchChange={handleModelCatalogAutoRemoteFetchChange}
             quotaGuardInputValues={quotaGuardInputValues}
             setQuotaGuardDraft={setQuotaGuardDraft}
             saveQuotaGuardField={saveQuotaGuardField}
@@ -1463,9 +1445,6 @@ function AdminSettingsPage() {
             modelForwardRuleRows={modelForwardRuleRows}
             updateModelForwardRuleRows={updateModelForwardRuleRows}
             commitModelForwardRulesDraft={commitModelForwardRulesDraft}
-            compactModelForwardRuleRows={compactModelForwardRuleRows}
-            updateCompactModelForwardRuleRows={updateCompactModelForwardRuleRows}
-            commitCompactModelForwardRulesDraft={commitCompactModelForwardRulesDraft}
             gatewayOriginatorInput={gatewayOriginatorInput}
             gatewayOriginatorDraft={gatewayOriginatorDraft}
             setGatewayOriginatorDraft={setGatewayOriginatorDraft}

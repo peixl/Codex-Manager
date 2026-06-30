@@ -10,7 +10,7 @@ export const ENV_DESCRIPTION_MAP: Record<string, string> = {
   CODEXMANAGER_CODEX_IMAGE_GENERATION_ENABLED:
     "控制 OpenAI Images 兼容入口是否启用；默认 1，填 0 会关闭 /v1/images/generations 和 /v1/images/edits。",
   CODEXMANAGER_CODEX_IMAGE_GENERATION_AUTO_INJECT_TOOL:
-    "控制普通 Responses 请求是否自动注入 image_generation tool；默认 1，填 0 时仅客户端显式传入 tool 才启用。",
+    "控制普通 Responses 请求是否自动注入 image_generation tool；默认 0，填 1 时会在客户端未显式传入 tool 时自动注入。",
   CODEXMANAGER_CODEX_IMAGE_MAIN_MODEL:
     "控制 Images API 兼容入口内部使用的 Codex 主模型；默认 gpt-5.4-mini。",
   CODEXMANAGER_CODEX_IMAGE_TOOL_MODEL:
@@ -177,32 +177,6 @@ export const WORKER_PRESETS: WorkerPreset[] = [
 ];
 
 export const CUSTOM_WORKER_MODE_VALUE = "__custom__";
-
-export const DEFAULT_FREE_ACCOUNT_MAX_MODEL_OPTIONS = [
-  "auto",
-  "gpt-5",
-  "gpt-5-codex",
-  "gpt-5-codex-mini",
-  "gpt-5.1",
-  "gpt-5.1-codex",
-  "gpt-5.1-codex-max",
-  "gpt-5.1-codex-mini",
-  "gpt-5.2",
-  "gpt-5.2-codex",
-  "gpt-5.3-codex",
-  "gpt-5.4-mini",
-  "gpt-5.4",
-] as const;
-
-export function formatFreeAccountModelLabel(
-  value: string | null | undefined,
-): string {
-  const normalized = String(value || "").trim();
-  if (!normalized || normalized === "auto") {
-    return "跟随请求";
-  }
-  return normalized;
-}
 
 export const SETTINGS_TABS = [
   "general",

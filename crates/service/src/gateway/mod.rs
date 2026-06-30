@@ -223,8 +223,9 @@ use cooldown::{
 };
 #[cfg(test)]
 pub(super) use failover::should_failover_after_refresh;
-use failover::should_failover_from_cached_snapshot;
-use failover::should_failover_from_low_quota_snapshot;
+use failover::{
+    should_failover_from_cached_snapshot_value, should_failover_from_low_quota_snapshot_value,
+};
 use http_bridge::respond_with_upstream;
 pub(crate) use http_bridge::summarize_upstream_error_hint_from_body;
 pub(crate) use http_bridge::PassthroughSseProtocol;
@@ -382,10 +383,10 @@ use openai_fallback::try_openai_fallback;
 pub(crate) use request_entry::handle_gateway_request;
 use request_gate::{request_gate_lock, RequestGateAcquireError};
 pub(crate) use request_log::write_request_log;
-use route_hint::apply_route_strategy;
+use route_hint::{apply_route_strategy, apply_route_strategy_with_source};
 use route_quality::record_route_quality;
-pub(crate) use runtime_config::fresh_upstream_client;
 pub(crate) use runtime_config::front_proxy_max_body_bytes;
+pub(crate) use runtime_config::upstream_client;
 pub(crate) use runtime_config::{account_max_inflight_limit, set_account_max_inflight_limit};
 use runtime_config::{
     async_upstream_client_for_account, fresh_async_upstream_client_for_account,
@@ -395,6 +396,7 @@ use runtime_config::{
 };
 use selection::collect_gateway_candidates;
 pub(crate) use selection::{
+    collect_gateway_candidates_for_accounts_with_low_quota_mode,
     collect_gateway_candidates_with_low_quota_mode, current_quota_guard_config,
     invalidate_candidate_cache, set_quota_guard_config, LowQuotaCandidateMode, QuotaGuardConfig,
 };
@@ -729,10 +731,6 @@ pub(crate) fn resolve_forwarded_model(model: &str) -> Option<String> {
     runtime_config::resolve_forwarded_model(model)
 }
 
-pub(crate) fn resolve_compact_forwarded_model(model: &str) -> Option<String> {
-    runtime_config::resolve_compact_forwarded_model(model)
-}
-
 /// 函数 `resolve_builtin_forwarded_model`
 ///
 /// 作者: gaohongshun
@@ -931,10 +929,7 @@ pub(crate) fn set_manual_preferred_account(account_id: &str) -> Result<(), Strin
         return Err("accountId is required".to_string());
     }
     let storage = open_storage().ok_or_else(|| "storage not initialized".to_string())?;
-    let found = storage
-        .find_account_by_id(id)
-        .map_err(|err| err.to_string())?
-        .is_some();
+    let found = storage.account_exists(id).map_err(|err| err.to_string())?;
     if !found {
         return Err("account not found".to_string());
     }
@@ -1019,20 +1014,27 @@ pub(crate) fn gateway_supports_official_responses_websocket(
 ///
 /// # 返回
 /// 返回函数执行结果
-pub(crate) fn gateway_collect_routed_candidates(
-    storage: &codexmanager_core::storage::Storage,
-    key_id: &str,
-    model: Option<&str>,
-) -> Result<
-    Vec<(
+pub(crate) struct GatewayRoutedCandidates {
+    pub(crate) candidates: Vec<(
         codexmanager_core::storage::Account,
         codexmanager_core::storage::Token,
     )>,
-    String,
-> {
+    pub(crate) route_strategy: &'static str,
+    pub(crate) route_source: &'static str,
+}
+
+pub(crate) fn gateway_collect_routed_candidates_with_log_source(
+    storage: &codexmanager_core::storage::Storage,
+    key_id: &str,
+    model: Option<&str>,
+) -> Result<GatewayRoutedCandidates, String> {
     let mut candidates = collect_gateway_candidates(storage)?;
-    apply_route_strategy(&mut candidates, key_id, model);
-    Ok(candidates)
+    let application = apply_route_strategy_with_source(&mut candidates, key_id, model);
+    Ok(GatewayRoutedCandidates {
+        candidates,
+        route_strategy: application.strategy_label,
+        route_source: application.source,
+    })
 }
 
 /// 函数 `gateway_record_failover_attempt`
@@ -1085,6 +1087,18 @@ pub(crate) fn gateway_resolve_openai_bearer_token(
     token: &mut codexmanager_core::storage::Token,
 ) -> Result<String, String> {
     resolve_openai_bearer_token(storage, account, token)
+}
+
+pub(crate) fn gateway_is_openai_api_base(base: &str) -> bool {
+    is_openai_api_base(base)
+}
+
+pub(crate) fn gateway_token_exchange_default_issuer() -> String {
+    runtime_config::token_exchange_default_issuer()
+}
+
+pub(crate) fn gateway_token_exchange_client_id() -> String {
+    runtime_config::token_exchange_client_id()
 }
 
 pub(crate) fn gateway_resolve_ws_prompt_cache_key(

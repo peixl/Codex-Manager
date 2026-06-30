@@ -279,6 +279,46 @@ fn apply_status_available_snapshot_recovers_limited_account_to_active() {
     );
 }
 
+#[test]
+fn apply_status_available_snapshot_reuses_existing_usage_ok_reason() {
+    let storage = Storage::open_in_memory().expect("open");
+    storage.init().expect("init");
+    let now = now_ts();
+    storage
+        .insert_account(&Account {
+            id: "acc-usage-ok".to_string(),
+            label: "usage-ok".to_string(),
+            issuer: "issuer".to_string(),
+            chatgpt_account_id: None,
+            workspace_id: None,
+            group_name: None,
+            sort: 0,
+            status: "active".to_string(),
+            created_at: now,
+            updated_at: now,
+        })
+        .expect("insert account");
+    set_account_status(&storage, "acc-usage-ok", "active", "usage_ok");
+    assert_eq!(storage.event_count().expect("count initial event"), 1);
+
+    let record = UsageSnapshotRecord {
+        account_id: "acc-usage-ok".to_string(),
+        used_percent: Some(12.0),
+        window_minutes: Some(300),
+        resets_at: None,
+        secondary_used_percent: Some(18.0),
+        secondary_window_minutes: Some(10080),
+        secondary_resets_at: None,
+        credits_json: None,
+        captured_at: now_ts(),
+    };
+
+    let availability = apply_status_from_snapshot(&storage, &record);
+
+    assert!(matches!(availability, Availability::Available));
+    assert_eq!(storage.event_count().expect("count events"), 1);
+}
+
 /// 函数 `mark_usage_unreachable_marks_401_403_as_unavailable_but_ignores_429`
 ///
 /// 作者: gaohongshun
@@ -540,7 +580,7 @@ fn apply_status_available_preserves_manual_disabled_status() {
 }
 
 #[test]
-fn apply_status_available_preserves_region_blocked_status() {
+fn apply_status_available_recovers_region_blocked_status() {
     let storage = Storage::open_in_memory().expect("open");
     storage.init().expect("init");
     let base_updated_at = now_ts() - 10;
@@ -584,13 +624,13 @@ fn apply_status_available_preserves_region_blocked_status() {
         .find_account_by_id("acc-region-blocked-status")
         .expect("find")
         .expect("exists");
-    assert_eq!(account.status, "unavailable");
+    assert_eq!(account.status, "active");
     let reasons = storage
         .latest_account_status_reasons(&["acc-region-blocked-status".to_string()])
         .expect("load reasons");
     assert_eq!(
         reasons.get("acc-region-blocked-status").map(String::as_str),
-        Some(REFRESH_TOKEN_REGION_BLOCKED_REASON)
+        Some("usage_ok")
     );
 }
 
@@ -795,6 +835,45 @@ fn refresh_token_invalid_grant_on_bad_request_marks_account_unavailable() {
         .expect("find")
         .expect("exists");
     assert_eq!(unavailable.status, "unavailable");
+}
+
+#[test]
+fn refresh_token_app_session_terminated_on_bad_request_marks_account_unavailable() {
+    let storage = Storage::open_in_memory().expect("open");
+    storage.init().expect("init");
+    let account = Account {
+        id: "acc-refresh-app-session-terminated-400".to_string(),
+        label: "main".to_string(),
+        issuer: "issuer".to_string(),
+        chatgpt_account_id: None,
+        workspace_id: None,
+        group_name: None,
+        sort: 0,
+        status: "active".to_string(),
+        created_at: now_ts(),
+        updated_at: now_ts(),
+    };
+    storage.insert_account(&account).expect("insert");
+
+    assert!(mark_account_unavailable_for_refresh_token_error(
+        &storage,
+        "acc-refresh-app-session-terminated-400",
+        "refresh token failed with status 400 Bad Request: code=app_session_terminated type=invalid_request_error Your session has ended. Please log in again."
+    ));
+    let unavailable = storage
+        .find_account_by_id("acc-refresh-app-session-terminated-400")
+        .expect("find")
+        .expect("exists");
+    assert_eq!(unavailable.status, "unavailable");
+    let reasons = storage
+        .latest_account_status_reasons(&["acc-refresh-app-session-terminated-400".to_string()])
+        .expect("load reasons");
+    assert_eq!(
+        reasons
+            .get("acc-refresh-app-session-terminated-400")
+            .map(String::as_str),
+        Some("refresh_token_invalid:app_session_terminated")
+    );
 }
 
 /// 函数 `refresh_token_unknown_401_marks_account_unavailable`

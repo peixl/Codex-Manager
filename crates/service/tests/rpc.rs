@@ -1395,7 +1395,7 @@ fn rpc_account_delete_by_statuses_deletes_only_selected_statuses() {
     );
 }
 
-/// 函数 `rpc_account_delete_by_statuses_rejects_unknown_status`
+/// 函数 `rpc_account_delete_by_statuses_deletes_unknown_status`
 ///
 /// 作者: gaohongshun
 ///
@@ -1407,8 +1407,31 @@ fn rpc_account_delete_by_statuses_deletes_only_selected_statuses() {
 /// # 返回
 /// 无
 #[test]
-fn rpc_account_delete_by_statuses_rejects_unknown_status() {
-    let _ctx = RpcTestContext::new("rpc-account-delete-by-statuses-unknown");
+fn rpc_account_delete_by_statuses_deletes_unknown_status() {
+    let ctx = RpcTestContext::new("rpc-account-delete-by-statuses-unknown");
+    let storage = Storage::open(ctx.db_path()).expect("open db");
+    storage.init().expect("init schema");
+    let now = now_ts();
+    for (idx, (id, status)) in [("acc-active", "active"), ("acc-unknown", "unknown")]
+        .into_iter()
+        .enumerate()
+    {
+        storage
+            .insert_account(&Account {
+                id: id.to_string(),
+                label: id.to_string(),
+                issuer: "https://auth.openai.com".to_string(),
+                chatgpt_account_id: None,
+                workspace_id: None,
+                group_name: None,
+                sort: idx as i64,
+                status: status.to_string(),
+                created_at: now,
+                updated_at: now,
+            })
+            .expect("insert account");
+    }
+
     let server = codexmanager_service::start_one_shot_server().expect("start server");
     let req = JsonRpcRequest {
         id: 79.into(),
@@ -1421,12 +1444,28 @@ fn rpc_account_delete_by_statuses_rejects_unknown_status() {
     let json = serde_json::to_string(&req).expect("serialize delete");
     let v = post_rpc(&server.addr, &json);
     let result = v.get("result").expect("result");
-    let message = result
-        .get("error")
-        .and_then(|value| value.as_str())
-        .expect("error message");
 
-    assert!(message.contains("unsupported cleanup statuses"));
+    assert_eq!(
+        result.get("deleted").and_then(|value| value.as_u64()),
+        Some(1)
+    );
+    let target_statuses = result
+        .get("targetStatuses")
+        .and_then(|value| value.as_array())
+        .expect("target statuses");
+    assert_eq!(
+        target_statuses
+            .iter()
+            .filter_map(|value| value.as_str())
+            .collect::<Vec<_>>(),
+        vec!["unknown"]
+    );
+    let remaining = storage.list_accounts().expect("list accounts");
+    let remaining_ids = remaining
+        .into_iter()
+        .map(|item| item.id)
+        .collect::<Vec<_>>();
+    assert_eq!(remaining_ids, vec!["acc-active"]);
 }
 
 /// 函数 `rpc_account_update_status_toggles_manual_enable_disable`
@@ -2299,6 +2338,94 @@ fn rpc_usage_list_empty() {
     );
 }
 
+#[test]
+fn rpc_usage_list_limit_returns_recent_latest_snapshots() {
+    let ctx = RpcTestContext::new("rpc-usage-list-limit");
+    let storage = Storage::open(ctx.db_path()).expect("open db");
+    storage.init().expect("init schema");
+    let now = now_ts();
+    for (account_id, captured_at, used_percent) in [
+        ("acc-old", now, 10.0),
+        ("acc-newest", now + 3, 30.0),
+        ("acc-middle", now + 2, 20.0),
+    ] {
+        storage
+            .insert_usage_snapshot(&UsageSnapshotRecord {
+                account_id: account_id.to_string(),
+                used_percent: Some(used_percent),
+                window_minutes: Some(180),
+                resets_at: None,
+                secondary_used_percent: None,
+                secondary_window_minutes: None,
+                secondary_resets_at: None,
+                credits_json: None,
+                captured_at,
+            })
+            .expect("insert usage snapshot");
+    }
+
+    let server = codexmanager_service::start_one_shot_server().expect("start server");
+    let req = JsonRpcRequest {
+        id: 17.into(),
+        method: "account/usage/list".to_string(),
+        params: Some(serde_json::json!({ "limit": 2 })),
+        trace: None,
+    };
+    let json = serde_json::to_string(&req).expect("serialize");
+    let v = post_rpc(&server.addr, &json);
+    let result = v.get("result").expect("result");
+    let items = result
+        .get("items")
+        .and_then(|value| value.as_array())
+        .expect("items array");
+
+    assert_eq!(items.len(), 2);
+    assert_eq!(
+        items
+            .iter()
+            .filter_map(|item| item.get("accountId").and_then(|value| value.as_str()))
+            .collect::<Vec<_>>(),
+        vec!["acc-newest", "acc-middle"]
+    );
+}
+
+#[test]
+fn rpc_usage_list_zero_limit_returns_empty_without_unbounded_read() {
+    let ctx = RpcTestContext::new("rpc-usage-list-zero-limit");
+    let storage = Storage::open(ctx.db_path()).expect("open db");
+    storage.init().expect("init schema");
+    storage
+        .insert_usage_snapshot(&UsageSnapshotRecord {
+            account_id: "acc-hidden".to_string(),
+            used_percent: Some(10.0),
+            window_minutes: Some(180),
+            resets_at: None,
+            secondary_used_percent: None,
+            secondary_window_minutes: None,
+            secondary_resets_at: None,
+            credits_json: None,
+            captured_at: now_ts(),
+        })
+        .expect("insert usage snapshot");
+
+    let server = codexmanager_service::start_one_shot_server().expect("start server");
+    let req = JsonRpcRequest {
+        id: 18.into(),
+        method: "account/usage/list".to_string(),
+        params: Some(serde_json::json!({ "limit": 0 })),
+        trace: None,
+    };
+    let json = serde_json::to_string(&req).expect("serialize");
+    let v = post_rpc(&server.addr, &json);
+    let result = v.get("result").expect("result");
+    let items = result
+        .get("items")
+        .and_then(|value| value.as_array())
+        .expect("items array");
+
+    assert!(items.is_empty(), "expected zero-limit usage list: {result}");
+}
+
 /// 函数 `rpc_usage_aggregate_returns_backend_summary`
 ///
 /// 作者: gaohongshun
@@ -2478,6 +2605,7 @@ fn rpc_requestlog_list_and_summary_support_pagination() {
                 reasoning_output_tokens: Some(0),
                 estimated_cost_usd: Some(0.01),
                 created_at,
+                ..RequestTokenStat::default()
             })
             .expect("insert token stat");
     }

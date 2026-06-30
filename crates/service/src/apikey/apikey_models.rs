@@ -5,7 +5,7 @@ use codexmanager_core::rpc::types::{
     ManagedModelRoutingResult, ManagedModelSourceMappingEntry,
     ManagedModelSourceMappingUpsertParams, ManagedModelSourceModelEntry,
     ManagedModelSourceModelUpsertParams, ManagedModelSourceSyncParams, ModelInfo,
-    ModelReasoningLevel, ModelTruncationPolicy, ModelsResponse,
+    ModelReasoningLevel, ModelServiceTier, ModelTruncationPolicy, ModelsResponse,
 };
 use codexmanager_core::storage::{
     now_ts, ModelCatalogModelRecord, ModelCatalogReasoningLevelRecord, ModelCatalogScopeRecord,
@@ -22,6 +22,7 @@ const MODEL_SOURCE_KIND_REMOTE: &str = "remote";
 const MODEL_SOURCE_KIND_CUSTOM: &str = "custom";
 const ROUTING_SOURCE_KIND_OPENAI_ACCOUNT: &str = "openai_account";
 const ROUTING_SOURCE_KIND_AGGREGATE_API: &str = "aggregate_api";
+const PREF_UNLINKED: &str = "unlinked";
 
 /// 函数 `read_model_options`
 ///
@@ -73,8 +74,10 @@ pub(crate) fn read_managed_model_catalog(
     let storage =
         storage_helpers::open_storage().ok_or_else(|| "storage unavailable".to_string())?;
     let cached_catalog = read_managed_model_catalog_from_storage(&storage)?;
-    let cached = managed_catalog_to_models_response(&cached_catalog);
-    if !refresh_remote && !cached.is_empty() {
+    let should_fetch_remote = refresh_remote
+        || (!managed_catalog_has_catalog_text_model(&cached_catalog)
+            && crate::app_settings::current_gateway_model_catalog_auto_remote_fetch());
+    if !should_fetch_remote {
         return Ok(cached_catalog);
     }
 
@@ -130,37 +133,20 @@ fn managed_catalog_has_catalog_text_model(catalog: &ManagedModelCatalogResult) -
 pub(crate) fn read_managed_model_catalog_from_storage(
     storage: &Storage,
 ) -> Result<ManagedModelCatalogResult, String> {
-    let rows = storage
-        .list_model_catalog_models(MODEL_CACHE_SCOPE_DEFAULT)
+    let snapshot = storage
+        .load_model_catalog_storage_snapshot(MODEL_CACHE_SCOPE_DEFAULT)
         .map_err(|e| e.to_string())?;
-    let scope_record = storage
-        .get_model_catalog_scope(MODEL_CACHE_SCOPE_DEFAULT)
-        .map_err(|e| e.to_string())?;
+    let rows = snapshot.models;
 
     if !rows.is_empty() {
-        let reasoning_levels = storage
-            .list_model_catalog_reasoning_levels(MODEL_CACHE_SCOPE_DEFAULT)
-            .map_err(|e| e.to_string())?;
-        let additional_speed_tiers = storage
-            .list_model_catalog_additional_speed_tiers(MODEL_CACHE_SCOPE_DEFAULT)
-            .map_err(|e| e.to_string())?;
-        let experimental_supported_tools = storage
-            .list_model_catalog_experimental_supported_tools(MODEL_CACHE_SCOPE_DEFAULT)
-            .map_err(|e| e.to_string())?;
-        let input_modalities = storage
-            .list_model_catalog_input_modalities(MODEL_CACHE_SCOPE_DEFAULT)
-            .map_err(|e| e.to_string())?;
-        let available_in_plans = storage
-            .list_model_catalog_available_in_plans(MODEL_CACHE_SCOPE_DEFAULT)
-            .map_err(|e| e.to_string())?;
+        let mut reasoning_by_slug = group_reasoning_levels_by_slug(snapshot.reasoning_levels);
+        let mut speed_tiers_by_slug = group_string_items_by_slug(snapshot.additional_speed_tiers);
+        let mut tools_by_slug = group_string_items_by_slug(snapshot.experimental_supported_tools);
+        let mut modalities_by_slug = group_string_items_by_slug(snapshot.input_modalities);
+        let mut plans_by_slug = group_string_items_by_slug(snapshot.available_in_plans);
 
-        let mut reasoning_by_slug = group_reasoning_levels_by_slug(reasoning_levels);
-        let mut speed_tiers_by_slug = group_string_items_by_slug(additional_speed_tiers);
-        let mut tools_by_slug = group_string_items_by_slug(experimental_supported_tools);
-        let mut modalities_by_slug = group_string_items_by_slug(input_modalities);
-        let mut plans_by_slug = group_string_items_by_slug(available_in_plans);
-
-        let response_extra = scope_record
+        let response_extra = snapshot
+            .scope
             .as_ref()
             .and_then(|record| parse_extra_json_map(Some(record.extra_json.as_str())))
             .unwrap_or_default();
@@ -190,7 +176,7 @@ pub(crate) fn read_managed_model_catalog_from_storage(
                 items: rebuilt_items,
                 extra: response_extra,
             });
-            if needs_structured_backfill(&rows, scope_record.is_none()) {
+            if needs_structured_backfill(&rows, snapshot.scope.is_none()) {
                 let _ = save_managed_model_catalog_rows(storage, &response, updated_at);
             }
             return Ok(response);
@@ -292,7 +278,7 @@ pub(crate) fn delete_managed_model_catalog_model(slug: &str) -> Result<(), Strin
     }
     let storage =
         storage_helpers::open_storage().ok_or_else(|| "storage unavailable".to_string())?;
-    delete_model_catalog_entry(&storage, normalized_slug)
+    delete_model_catalog_entry(&storage, normalized_slug, true)
 }
 
 pub(crate) fn prune_stale_remote_managed_model_catalog() -> Result<ManagedModelCatalogResult, String>
@@ -447,7 +433,12 @@ pub(crate) fn delete_managed_model_source_mapping(
     let source_id = normalize_required("sourceId", source_id)?;
     let upstream_model = normalize_required("upstreamModel", upstream_model)?;
     storage
-        .delete_model_source_mapping_with_unlink_preference(&id, &source_kind, &source_id, &upstream_model)
+        .delete_model_source_mapping_with_unlink_preference(
+            &id,
+            &source_kind,
+            &source_id,
+            &upstream_model,
+        )
         .map_err(|err| format!("delete model mapping failed: {err}"))
 }
 
@@ -495,7 +486,8 @@ pub(crate) fn bootstrap_account_pool_model_routes(
 
 pub(crate) fn bootstrap_aggregate_api_model_routes(storage: &Storage) -> Result<(), String> {
     let active_source_ids = active_aggregate_api_source_ids(storage)?;
-    prune_stale_aggregate_api_source_routes(storage, &active_source_ids)?;
+    let existing_source_ids = existing_aggregate_api_source_ids(storage)?;
+    prune_deleted_aggregate_api_source_routes(storage, &existing_source_ids)?;
     for source_id in active_source_ids {
         auto_associate_source_models(
             storage,
@@ -520,20 +512,8 @@ fn sync_openai_account_source_models_with_options(
     allow_remote_catalog_fetch: bool,
 ) -> Result<(), String> {
     let requested_source_id = source_id.and_then(normalize_optional);
-    let accounts = storage
-        .list_accounts()
-        .map_err(|err| format!("list accounts failed: {err}"))?
-        .into_iter()
-        .filter(|account| account.status == "active")
-        .filter(|account| match requested_source_id.as_deref() {
-            Some(source_id) => account.id == source_id,
-            None => true,
-        })
-        .collect::<Vec<_>>();
-    let active_source_ids = accounts
-        .iter()
-        .map(|account| account.id.clone())
-        .collect::<HashSet<_>>();
+    let accounts = active_openai_account_sources(storage, requested_source_id.as_deref())?;
+    let active_source_ids = accounts.iter().cloned().collect::<HashSet<_>>();
     if let Some(source_id) = requested_source_id.as_deref() {
         if !active_source_ids.contains(source_id) {
             storage
@@ -562,12 +542,12 @@ fn sync_openai_account_source_models_with_options(
         .filter(|item| item.model.supported_in_api)
         .map(|item| item.model.slug)
         .collect::<Vec<_>>();
-    for account in accounts {
+    for account_id in accounts {
         if !platform_models.is_empty() {
             storage
                 .upsert_discovered_model_source_models(
                     ROUTING_SOURCE_KIND_OPENAI_ACCOUNT,
-                    account.id.as_str(),
+                    account_id.as_str(),
                     platform_models.as_slice(),
                     "synced",
                 )
@@ -576,7 +556,7 @@ fn sync_openai_account_source_models_with_options(
         auto_associate_source_models(
             storage,
             ROUTING_SOURCE_KIND_OPENAI_ACCOUNT,
-            account.id.as_str(),
+            account_id.as_str(),
             true,
         )?;
     }
@@ -587,20 +567,11 @@ fn prune_stale_openai_account_source_routes(
     storage: &Storage,
     active_source_ids: &HashSet<String>,
 ) -> Result<(), String> {
-    let mut known_source_ids = storage
-        .list_model_source_models(Some(ROUTING_SOURCE_KIND_OPENAI_ACCOUNT), None)
+    let known_source_ids = storage
+        .list_model_route_source_ids_for_kind(ROUTING_SOURCE_KIND_OPENAI_ACCOUNT)
         .map_err(|err| format!("list account source models failed: {err}"))?
         .into_iter()
-        .map(|model| model.source_id)
         .collect::<HashSet<_>>();
-    for mapping in storage
-        .list_model_source_mappings(None)
-        .map_err(|err| format!("list model mappings failed: {err}"))?
-        .into_iter()
-        .filter(|mapping| mapping.source_kind == ROUTING_SOURCE_KIND_OPENAI_ACCOUNT)
-    {
-        known_source_ids.insert(mapping.source_id);
-    }
     for source_id in known_source_ids {
         if active_source_ids.contains(source_id.as_str()) {
             continue;
@@ -633,60 +604,43 @@ where
     F: FnMut(&str) -> Result<Vec<String>, String>,
 {
     let requested_source_id = source_id.and_then(normalize_optional);
-    let apis = storage
-        .list_aggregate_apis()
-        .map_err(|err| format!("list aggregate apis failed: {err}"))?;
-    let active_source_ids = apis
-        .iter()
-        .filter(|api| api.status == "active")
-        .map(|api| api.id.clone())
-        .collect::<HashSet<_>>();
-    match requested_source_id.as_deref() {
-        Some(source_id) if !active_source_ids.contains(source_id) => {
-            let stale_upstream_models = stale_source_upstream_models(
-                storage,
-                ROUTING_SOURCE_KIND_AGGREGATE_API,
-                source_id,
-            )?;
-            storage
-                .delete_model_source_mapping_preferences_for_source(
-                    ROUTING_SOURCE_KIND_AGGREGATE_API,
-                    source_id,
-                )
-                .map_err(|err| format!("delete api preferences failed: {err}"))?;
-            storage
-                .delete_model_source_routes_for_source(ROUTING_SOURCE_KIND_AGGREGATE_API, source_id)
-                .map_err(|err| format!("delete stale aggregate api source routes failed: {err}"))?;
-            cleanup_orphan_auto_catalog_models(storage, &stale_upstream_models)?;
-            if apis.iter().any(|api| api.id == source_id) {
+    let api_ids = match requested_source_id.as_deref() {
+        Some(source_id) => {
+            let Some(status) = storage
+                .find_aggregate_api_status_by_id(source_id)
+                .map_err(|err| format!("find aggregate api failed: {err}"))?
+            else {
+                cleanup_missing_aggregate_api_source(storage, source_id)?;
+                return Err(format!("aggregate api `{source_id}` not found"));
+            };
+            if !status.trim().eq_ignore_ascii_case("active") {
+                cleanup_missing_aggregate_api_source(storage, source_id)?;
                 return Err(format!("aggregate api `{source_id}` is disabled"));
             }
-            return Err(format!("aggregate api `{source_id}` not found"));
+            vec![source_id.to_string()]
         }
-        Some(_) => {}
-        None => prune_stale_aggregate_api_source_routes(storage, &active_source_ids)?,
-    }
+        None => {
+            let existing_source_ids = existing_aggregate_api_source_ids(storage)?;
+            prune_deleted_aggregate_api_source_routes(storage, &existing_source_ids)?;
+            storage
+                .list_active_aggregate_api_ids()
+                .map_err(|err| format!("list active aggregate api ids failed: {err}"))?
+        }
+    };
     let mut synced_any = false;
     let mut last_error: Option<String> = None;
-    for api in apis
-        .into_iter()
-        .filter(|api| api.status == "active")
-        .filter(|api| match requested_source_id.as_deref() {
-            Some(source_id) => api.id == source_id,
-            None => true,
-        })
-    {
-        match discover_models(api.id.as_str()) {
+    for api_id in api_ids {
+        match discover_models(api_id.as_str()) {
             Ok(models) => {
                 let previous_upstream_models = stale_source_upstream_models(
                     storage,
                     ROUTING_SOURCE_KIND_AGGREGATE_API,
-                    api.id.as_str(),
+                    api_id.as_str(),
                 )?;
                 let synced_source_models = storage
                     .upsert_discovered_model_source_models(
                         ROUTING_SOURCE_KIND_AGGREGATE_API,
-                        api.id.as_str(),
+                        api_id.as_str(),
                         models.as_slice(),
                         "synced",
                     )
@@ -703,13 +657,13 @@ where
                 auto_associate_source_models(
                     storage,
                     ROUTING_SOURCE_KIND_AGGREGATE_API,
-                    api.id.as_str(),
+                    api_id.as_str(),
                     true,
                 )?;
                 synced_any = true;
             }
             Err(err) => {
-                last_error = Some(format!("{}: {err}", api.id));
+                last_error = Some(format!("{api_id}: {err}"));
             }
         }
     }
@@ -721,38 +675,70 @@ where
     Ok(())
 }
 
-fn active_aggregate_api_source_ids(storage: &Storage) -> Result<HashSet<String>, String> {
-    storage
-        .list_aggregate_apis()
-        .map_err(|err| format!("list aggregate apis failed: {err}"))
-        .map(|apis| {
-            apis.into_iter()
-                .filter(|api| api.status == "active")
-                .map(|api| api.id)
-                .collect::<HashSet<_>>()
-        })
+fn active_openai_account_sources(
+    storage: &Storage,
+    requested_source_id: Option<&str>,
+) -> Result<Vec<String>, String> {
+    if let Some(source_id) = requested_source_id {
+        let status = storage
+            .find_account_status_by_id(source_id)
+            .map_err(|err| format!("find account failed: {err}"))?;
+        if status
+            .as_deref()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("active"))
+        {
+            Ok(vec![source_id.to_string()])
+        } else {
+            Ok(Vec::new())
+        }
+    } else {
+        storage
+            .list_account_ids_by_statuses(&["active".to_string()])
+            .map_err(|err| format!("list active account ids failed: {err}"))
+    }
 }
 
-fn prune_stale_aggregate_api_source_routes(
+fn cleanup_missing_aggregate_api_source(storage: &Storage, source_id: &str) -> Result<(), String> {
+    let stale_upstream_models =
+        stale_source_upstream_models(storage, ROUTING_SOURCE_KIND_AGGREGATE_API, source_id)?;
+    storage
+        .delete_model_source_mapping_preferences_for_source(
+            ROUTING_SOURCE_KIND_AGGREGATE_API,
+            source_id,
+        )
+        .map_err(|err| format!("delete api preferences failed: {err}"))?;
+    storage
+        .delete_model_source_routes_for_source(ROUTING_SOURCE_KIND_AGGREGATE_API, source_id)
+        .map_err(|err| format!("delete stale aggregate api source routes failed: {err}"))?;
+    cleanup_orphan_auto_catalog_models(storage, &stale_upstream_models)?;
+    Ok(())
+}
+
+fn active_aggregate_api_source_ids(storage: &Storage) -> Result<HashSet<String>, String> {
+    storage
+        .list_active_aggregate_api_ids()
+        .map_err(|err| format!("list active aggregate api ids failed: {err}"))
+        .map(|api_ids| api_ids.into_iter().collect::<HashSet<_>>())
+}
+
+fn existing_aggregate_api_source_ids(storage: &Storage) -> Result<HashSet<String>, String> {
+    storage
+        .list_aggregate_api_ids()
+        .map_err(|err| format!("list aggregate api ids failed: {err}"))
+        .map(|api_ids| api_ids.into_iter().collect::<HashSet<_>>())
+}
+
+fn prune_deleted_aggregate_api_source_routes(
     storage: &Storage,
-    active_source_ids: &HashSet<String>,
+    existing_source_ids: &HashSet<String>,
 ) -> Result<(), String> {
-    let mut known_source_ids = storage
-        .list_model_source_models(Some(ROUTING_SOURCE_KIND_AGGREGATE_API), None)
-        .map_err(|err| format!("list aggregate api source models failed: {err}"))?
+    let known_source_ids = storage
+        .list_model_route_source_ids_for_kind(ROUTING_SOURCE_KIND_AGGREGATE_API)
+        .map_err(|err| format!("list aggregate api source model ids failed: {err}"))?
         .into_iter()
-        .map(|model| model.source_id)
         .collect::<HashSet<_>>();
-    for mapping in storage
-        .list_model_source_mappings(None)
-        .map_err(|err| format!("list model mappings failed: {err}"))?
-        .into_iter()
-        .filter(|mapping| mapping.source_kind == ROUTING_SOURCE_KIND_AGGREGATE_API)
-    {
-        known_source_ids.insert(mapping.source_id);
-    }
     for source_id in known_source_ids {
-        if active_source_ids.contains(source_id.as_str()) {
+        if existing_source_ids.contains(source_id.as_str()) {
             continue;
         }
         let stale_upstream_models = stale_source_upstream_models(
@@ -796,41 +782,39 @@ fn cleanup_orphan_auto_catalog_models(
     }
 
     let catalog_models = storage
-        .list_model_catalog_models(MODEL_CACHE_SCOPE_DEFAULT)
+        .list_remote_unedited_model_catalog_models_for_slugs(
+            MODEL_CACHE_SCOPE_DEFAULT,
+            &candidate_slugs.iter().cloned().collect::<Vec<_>>(),
+        )
         .map_err(|err| format!("list model catalog failed: {err}"))?;
     if catalog_models.is_empty() {
         return Ok(());
     }
 
     let enabled_mappings = storage
-        .list_model_source_mappings(None)
+        .list_enabled_model_source_mapping_platform_slugs_for_platforms(
+            &candidate_slugs.iter().cloned().collect::<Vec<_>>(),
+        )
         .map_err(|err| format!("list model mappings failed: {err}"))?
         .into_iter()
-        .filter(|mapping| mapping.enabled)
-        .map(|mapping| mapping.platform_model_slug)
         .collect::<HashSet<_>>();
 
     let remaining_source_model_slugs = storage
-        .list_model_source_models(None, None)
+        .list_model_source_model_upstream_models_for_upstream_models(
+            &candidate_slugs.iter().cloned().collect::<Vec<_>>(),
+        )
         .map_err(|err| format!("list source models failed: {err}"))?
         .into_iter()
-        .map(|model| model.upstream_model)
         .collect::<HashSet<_>>();
 
     for model in catalog_models {
-        if !candidate_slugs.contains(model.slug.as_str()) {
-            continue;
-        }
-        if model.source_kind != MODEL_SOURCE_KIND_REMOTE || model.user_edited {
-            continue;
-        }
         if remaining_source_model_slugs.contains(model.slug.as_str()) {
             continue;
         }
         if enabled_mappings.contains(model.slug.as_str()) {
             continue;
         }
-        delete_model_catalog_entry(storage, model.slug.as_str())?;
+        delete_model_catalog_entry(storage, model.slug.as_str(), false)?;
     }
     Ok(())
 }
@@ -864,12 +848,23 @@ fn auto_associate_source_models(
     auto_create_platform_models: bool,
 ) -> Result<(), String> {
     let existing_source_platform_mappings = storage
-        .list_model_source_mappings(None)
+        .list_model_source_mapping_platform_slugs_for_source(source_kind, source_id)
         .map_err(|err| format!("list model mappings failed: {err}"))?
         .into_iter()
-        .filter(|mapping| mapping.source_kind == source_kind && mapping.source_id == source_id)
-        .map(|mapping| mapping.platform_model_slug)
         .collect::<HashSet<_>>();
+
+    let aggregate_api_model_slugs: HashSet<String> =
+        if source_kind == ROUTING_SOURCE_KIND_OPENAI_ACCOUNT {
+            storage
+                .list_enabled_model_source_mapping_platform_slugs_for_kind(
+                    ROUTING_SOURCE_KIND_AGGREGATE_API,
+                )
+                .map_err(|err| format!("list aggregate api model mappings failed: {err}"))?
+                .into_iter()
+                .collect()
+        } else {
+            HashSet::new()
+        };
 
     let prefs: std::collections::HashMap<String, String> = storage
         .list_model_source_mapping_preferences(source_kind, source_id)
@@ -879,12 +874,8 @@ fn auto_associate_source_models(
         .collect();
 
     let source_models = storage
-        .list_model_source_models(Some(source_kind), Some(source_id))
-        .map_err(|err| format!("list source models failed: {err}"))?
-        .into_iter()
-        .filter(|model| model.status == "available")
-        .filter(|model| !model.upstream_model.trim().is_empty())
-        .collect::<Vec<_>>();
+        .list_available_model_source_models_for_source(source_kind, source_id)
+        .map_err(|err| format!("list source models failed: {err}"))?;
     if source_models.is_empty() {
         return Ok(());
     }
@@ -908,6 +899,9 @@ fn auto_associate_source_models(
         for source_model in &source_models {
             let upstream_model = source_model.upstream_model.trim();
             if upstream_model.is_empty() || known_slugs.contains(upstream_model) {
+                continue;
+            }
+            if prefs.get(upstream_model).map(String::as_str) == Some(PREF_UNLINKED) {
                 continue;
             }
             let Some(model) = auto_platform_model_from_source_model(source_model) else {
@@ -944,11 +938,19 @@ fn auto_associate_source_models(
         if !platform_slugs.contains(source_model.upstream_model.as_str()) {
             continue;
         }
+        if source_kind == ROUTING_SOURCE_KIND_OPENAI_ACCOUNT
+            && aggregate_api_model_slugs.contains(source_model.upstream_model.as_str())
+        {
+            continue;
+        }
         if existing_source_platform_mappings.contains(source_model.upstream_model.as_str()) {
             continue;
         }
-        let enabled = match prefs.get(source_model.upstream_model.as_str()).map(String::as_str) {
-            Some("unlinked") => continue,
+        let enabled = match prefs
+            .get(source_model.upstream_model.as_str())
+            .map(String::as_str)
+        {
+            Some(PREF_UNLINKED) => continue,
             Some(v) => v != "disabled",
             None => true,
         };
@@ -974,9 +976,7 @@ fn auto_associate_source_models(
         if let Err(err) =
             ensure_model_price_rules_for_aggregate_api(storage, source_id, &source_models)
         {
-            log::warn!(
-                "aggregate API {source_id}: 自动创建模型价格规则失败: {err}"
-            );
+            log::warn!("aggregate API {source_id}: 自动创建模型价格规则失败: {err}");
         }
     }
 
@@ -988,27 +988,33 @@ fn ensure_model_price_rules_for_aggregate_api(
     source_id: &str,
     source_models: &[ModelSourceModel],
 ) -> Result<(), String> {
+    let mut source_model_slugs = source_models
+        .iter()
+        .map(|model| model.upstream_model.trim())
+        .filter(|slug| !slug.is_empty())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    source_model_slugs.sort();
+    source_model_slugs.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
     let existing_patterns: HashSet<String> = storage
-        .list_enabled_model_price_rules()
-        .map_err(|err| format!("list model price rules failed: {err}"))?
+        .list_enabled_model_price_rule_patterns_for_patterns(&source_model_slugs)
+        .map_err(|err| format!("list model price rule patterns failed: {err}"))?
         .into_iter()
-        .map(|rule| rule.model_pattern.to_ascii_lowercase())
         .collect();
 
     let now = now_ts();
-    for model in source_models {
-        let slug = model.upstream_model.trim();
-        if slug.is_empty() || existing_patterns.contains(&slug.to_ascii_lowercase()) {
+    for slug in source_model_slugs {
+        if existing_patterns.contains(&slug.to_ascii_lowercase()) {
             continue;
         }
-        if crate::quota::model_pricing::resolve_model_price(slug, 0).is_some() {
+        if crate::quota::model_pricing::resolve_model_price(slug.as_str(), 0).is_some() {
             continue;
         }
         storage
             .upsert_model_price_rule(&ModelPriceRule {
                 id: format!("agg-sync-{source_id}-{slug}"),
-                provider: crate::quota::model_pricing::infer_provider(slug).to_string(),
-                model_pattern: slug.to_string(),
+                provider: crate::quota::model_pricing::infer_provider(slug.as_str()).to_string(),
+                model_pattern: slug.clone(),
                 match_type: "exact".to_string(),
                 billing_mode: "standard".to_string(),
                 currency: "USD".to_string(),
@@ -1033,6 +1039,7 @@ fn ensure_model_price_rules_for_aggregate_api(
                 updated_at: now,
             })
             .map_err(|err| format!("upsert model price rule for {slug} failed: {err}"))?;
+        crate::quota::model_pricing::invalidate_price_rule_cache();
     }
     Ok(())
 }
@@ -1058,10 +1065,10 @@ fn ensure_platform_model_enableable(storage: &Storage, model: &ModelInfo) -> Res
     if !model.supported_in_api {
         return Ok(());
     }
-    let mappings = storage
-        .list_enabled_model_source_mappings_for_platform(model.slug.as_str())
-        .map_err(|err| format!("list model mappings failed: {err}"))?;
-    if mappings.is_empty() {
+    let has_enabled_mapping = storage
+        .has_enabled_model_source_mapping_for_platform(model.slug.as_str())
+        .map_err(|err| format!("check model mappings failed: {err}"))?;
+    if !has_enabled_mapping {
         return Err(format!(
             "模型 `{}` 启用 API 前至少需要一个启用的来源映射",
             model.slug
@@ -1072,10 +1079,8 @@ fn ensure_platform_model_enableable(storage: &Storage, model: &ModelInfo) -> Res
 
 fn ensure_platform_model_exists(storage: &Storage, slug: &str) -> Result<(), String> {
     let exists = storage
-        .list_model_catalog_models(MODEL_CACHE_SCOPE_DEFAULT)
-        .map_err(|err| format!("list model catalog failed: {err}"))?
-        .into_iter()
-        .any(|model| model.slug == slug);
+        .model_catalog_model_exists(MODEL_CACHE_SCOPE_DEFAULT, slug)
+        .map_err(|err| format!("check model catalog failed: {err}"))?;
     if exists {
         Ok(())
     } else {
@@ -1089,16 +1094,26 @@ fn ensure_source_exists(
     source_id: &str,
 ) -> Result<(), String> {
     match source_kind {
-        ROUTING_SOURCE_KIND_OPENAI_ACCOUNT => storage
-            .find_account_by_id(source_id)
-            .map_err(|err| format!("read account failed: {err}"))?
-            .map(|_| ())
-            .ok_or_else(|| "账号来源不存在".to_string()),
-        ROUTING_SOURCE_KIND_AGGREGATE_API => storage
-            .find_aggregate_api_by_id(source_id)
-            .map_err(|err| format!("read aggregate api failed: {err}"))?
-            .map(|_| ())
-            .ok_or_else(|| "上游 API 来源不存在".to_string()),
+        ROUTING_SOURCE_KIND_OPENAI_ACCOUNT => {
+            if storage
+                .account_exists(source_id)
+                .map_err(|err| format!("read account failed: {err}"))?
+            {
+                Ok(())
+            } else {
+                Err("账号来源不存在".to_string())
+            }
+        }
+        ROUTING_SOURCE_KIND_AGGREGATE_API => {
+            if storage
+                .aggregate_api_exists(source_id)
+                .map_err(|err| format!("read aggregate api failed: {err}"))?
+            {
+                Ok(())
+            } else {
+                Err("上游 API 来源不存在".to_string())
+            }
+        }
         _ => Err("unsupported model source kind".to_string()),
     }
 }
@@ -1110,10 +1125,8 @@ fn ensure_source_model_exists(
     upstream_model: &str,
 ) -> Result<(), String> {
     let exists = storage
-        .list_model_source_models(Some(source_kind), Some(source_id))
-        .map_err(|err| format!("list source models failed: {err}"))?
-        .into_iter()
-        .any(|model| model.upstream_model == upstream_model && model.status == "available");
+        .available_source_model_exists(source_kind, source_id, upstream_model)
+        .map_err(|err| format!("check source model failed: {err}"))?;
     if exists {
         Ok(())
     } else {
@@ -1388,6 +1401,10 @@ fn normalize_model_info(mut model: ModelInfo) -> Option<ModelInfo> {
     if model.input_modalities.is_empty() {
         model.input_modalities = default_input_modalities();
     }
+    model.service_tiers = normalize_service_tiers(model.service_tiers);
+    model.default_service_tier = model
+        .default_service_tier
+        .and_then(|value| normalize_optional(value));
     Some(model)
 }
 
@@ -1399,10 +1416,23 @@ fn model_info_from_row(
     input_modalities: Option<Vec<String>>,
     available_in_plans: Option<Vec<String>>,
 ) -> Option<ModelInfo> {
+    let mut extra = parse_extra_json_map(Some(row.extra_json.as_str())).unwrap_or_default();
+    let service_tiers = take_json_field(&mut extra, &["service_tiers", "serviceTiers"])
+        .and_then(|value| serde_json::from_value::<Vec<ModelServiceTier>>(value).ok())
+        .map(normalize_service_tiers)
+        .unwrap_or_default();
+    let default_service_tier =
+        take_json_field(&mut extra, &["default_service_tier", "defaultServiceTier"])
+            .and_then(|value| value.as_str().map(str::to_string))
+            .and_then(normalize_optional);
+    let upgrade_info = take_json_field(&mut extra, &["upgrade_info", "upgradeInfo"]);
     let mut model = ModelInfo {
         slug: row.slug.clone(),
         display_name: row.display_name.clone(),
-        extra: parse_extra_json_map(Some(row.extra_json.as_str())).unwrap_or_default(),
+        service_tiers,
+        default_service_tier,
+        upgrade_info,
+        extra,
         ..Default::default()
     };
 
@@ -1660,7 +1690,7 @@ fn model_record_from_model(
         effective_context_window_percent: model.effective_context_window_percent,
         minimal_client_version_json: serialize_json_option(&model.minimal_client_version)?,
         supports_search_tool: model.supports_search_tool,
-        extra_json: serialize_extra_map(&model.extra)?,
+        extra_json: model_extra_json(model)?,
         sort_index,
         updated_at,
     })
@@ -1675,7 +1705,7 @@ fn replace_model_catalog_entry(
     if let Some(previous_slug) = previous_slug {
         let normalized_previous = previous_slug.trim();
         if !normalized_previous.is_empty() && normalized_previous != target_slug {
-            delete_model_catalog_entry(storage, normalized_previous)?;
+            delete_model_catalog_entry(storage, normalized_previous, false)?;
         }
     }
 
@@ -1756,7 +1786,47 @@ fn replace_model_catalog_entry(
     Ok(())
 }
 
-fn delete_model_catalog_entry(storage: &Storage, slug: &str) -> Result<(), String> {
+fn delete_model_catalog_entry(
+    storage: &Storage,
+    slug: &str,
+    set_unlink_prefs: bool,
+) -> Result<(), String> {
+    if set_unlink_prefs {
+        match storage.list_model_source_mappings(Some(slug)) {
+            Ok(mappings) => {
+                let mut errors: Vec<String> = Vec::new();
+                for mapping in &mappings {
+                    if let Err(err) = storage.delete_model_source_mapping_with_unlink_preference(
+                        &mapping.id,
+                        &mapping.source_kind,
+                        &mapping.source_id,
+                        &mapping.upstream_model,
+                    ) {
+                        log::warn!(
+                            "event=model_catalog_delete_unlink_preference_failed slug={slug} \
+                             source_kind={} source_id={} upstream_model={} err={err:?}",
+                            mapping.source_kind,
+                            mapping.source_id,
+                            mapping.upstream_model,
+                        );
+                        errors.push(format!("{}: {err}", mapping.upstream_model,));
+                    }
+                }
+                if !errors.is_empty() {
+                    return Err(format!(
+                        "无法为所有来源模型设置删除偏好: {}",
+                        errors.join("; "),
+                    ));
+                }
+            }
+            Err(err) => {
+                log::warn!(
+                    "event=model_catalog_delete_list_mappings_failed slug={slug} err={err:?}"
+                );
+                return Err(format!("无法读取模型来源映射: {err}"));
+            }
+        }
+    }
     storage
         .delete_model_group_model_references(slug)
         .map_err(|e| e.to_string())?;
@@ -1767,24 +1837,16 @@ fn delete_model_catalog_entry(storage: &Storage, slug: &str) -> Result<(), Strin
         .delete_model_catalog_reasoning_levels(MODEL_CACHE_SCOPE_DEFAULT, slug)
         .map_err(|e| e.to_string())?;
     storage
-        .delete_model_catalog_string_items(
+        .delete_model_catalog_string_item_kinds(
             MODEL_CACHE_SCOPE_DEFAULT,
             slug,
-            "additional_speed_tiers",
+            &[
+                "additional_speed_tiers",
+                "experimental_supported_tools",
+                "input_modalities",
+                "available_in_plans",
+            ],
         )
-        .map_err(|e| e.to_string())?;
-    storage
-        .delete_model_catalog_string_items(
-            MODEL_CACHE_SCOPE_DEFAULT,
-            slug,
-            "experimental_supported_tools",
-        )
-        .map_err(|e| e.to_string())?;
-    storage
-        .delete_model_catalog_string_items(MODEL_CACHE_SCOPE_DEFAULT, slug, "input_modalities")
-        .map_err(|e| e.to_string())?;
-    storage
-        .delete_model_catalog_string_items(MODEL_CACHE_SCOPE_DEFAULT, slug, "available_in_plans")
         .map_err(|e| e.to_string())?;
     storage
         .delete_model_catalog_model(MODEL_CACHE_SCOPE_DEFAULT, slug)
@@ -1801,16 +1863,12 @@ fn prune_unedited_remote_model_catalog_entries_missing_from_remote(
         .iter()
         .map(|model| model.slug.as_str())
         .collect::<HashSet<_>>();
-    let rows = storage
-        .list_model_catalog_models(MODEL_CACHE_SCOPE_DEFAULT)
+    let slugs = storage
+        .list_remote_unedited_model_catalog_slugs(MODEL_CACHE_SCOPE_DEFAULT)
         .map_err(|e| e.to_string())?;
-    for row in rows {
-        let source_kind = normalize_source_kind(Some(row.source_kind.as_str()));
-        if source_kind == MODEL_SOURCE_KIND_REMOTE
-            && !row.user_edited
-            && !remote_slugs.contains(row.slug.as_str())
-        {
-            delete_model_catalog_entry(storage, row.slug.as_str())?;
+    for slug in slugs {
+        if !remote_slugs.contains(slug.as_str()) {
+            delete_model_catalog_entry(storage, slug.as_str(), false)?;
         }
     }
     Ok(())
@@ -1873,8 +1931,12 @@ fn merge_model_info(mut cached: ModelInfo, incoming: ModelInfo) -> ModelInfo {
         cached.additional_speed_tiers,
         incoming.additional_speed_tiers,
     );
+    cached.service_tiers = merge_service_tiers(cached.service_tiers, incoming.service_tiers);
+    cached.default_service_tier =
+        merge_option_string(cached.default_service_tier, incoming.default_service_tier);
     cached.availability_nux = incoming.availability_nux.or(cached.availability_nux);
     cached.upgrade = incoming.upgrade.or(cached.upgrade);
+    cached.upgrade_info = incoming.upgrade_info.or(cached.upgrade_info);
     cached.base_instructions =
         merge_option_string(cached.base_instructions, incoming.base_instructions);
     cached.model_messages = incoming.model_messages.or(cached.model_messages);
@@ -1999,6 +2061,35 @@ fn merge_string_vec(cached: Vec<String>, incoming: Vec<String>) -> Vec<String> {
     merged
 }
 
+fn merge_service_tiers(
+    cached: Vec<ModelServiceTier>,
+    incoming: Vec<ModelServiceTier>,
+) -> Vec<ModelServiceTier> {
+    let incoming = normalize_service_tiers(incoming);
+    if incoming.is_empty() {
+        normalize_service_tiers(cached)
+    } else {
+        incoming
+    }
+}
+
+fn normalize_service_tiers(tiers: Vec<ModelServiceTier>) -> Vec<ModelServiceTier> {
+    let mut normalized = Vec::new();
+    let mut seen = HashSet::new();
+    for mut tier in tiers {
+        let id = tier.id.trim().to_string();
+        if id.is_empty() || !seen.insert(id.clone()) {
+            continue;
+        }
+        let name = tier.name.trim().to_string();
+        tier.id = id.clone();
+        tier.name = if name.is_empty() { id } else { name };
+        tier.description = tier.description.trim().to_string();
+        normalized.push(tier);
+    }
+    normalized
+}
+
 fn merge_extra_maps(
     mut cached: BTreeMap<String, Value>,
     incoming: BTreeMap<String, Value>,
@@ -2028,6 +2119,35 @@ fn serialize_json_option(value: &Option<Value>) -> Result<Option<String>, String
         .as_ref()
         .map(|item| serde_json::to_string(item).map_err(|e| e.to_string()))
         .transpose()
+}
+
+fn take_json_field(extra: &mut BTreeMap<String, Value>, keys: &[&str]) -> Option<Value> {
+    for key in keys {
+        if let Some(value) = extra.remove(*key) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn model_extra_json(model: &ModelInfo) -> Result<String, String> {
+    let mut extra = model.extra.clone();
+    if !model.service_tiers.is_empty() {
+        extra.insert(
+            "service_tiers".to_string(),
+            serde_json::to_value(&model.service_tiers).map_err(|e| e.to_string())?,
+        );
+    }
+    if let Some(value) = model.default_service_tier.as_deref() {
+        extra.insert(
+            "default_service_tier".to_string(),
+            Value::String(value.to_string()),
+        );
+    }
+    if let Some(value) = model.upgrade_info.clone() {
+        extra.insert("upgrade_info".to_string(), value);
+    }
+    serialize_extra_map(&extra)
 }
 
 fn serialize_extra_map(extra: &BTreeMap<String, Value>) -> Result<String, String> {
@@ -2109,1551 +2229,5 @@ fn needs_structured_backfill(rows: &[ModelCatalogModelRecord], missing_scope_row
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-
-    use codexmanager_core::storage::{
-        now_ts, Account, AggregateApi, ModelCatalogModelRecord, ModelGroupModel,
-        ModelSourceMapping, ModelSourceModel, Storage,
-    };
-    use serde_json::{json, Value};
-
-    use super::{
-        auto_associate_aggregate_api_source_models, auto_associate_source_models,
-        auto_platform_model_from_source_model, bootstrap_account_pool_model_routes,
-        bootstrap_aggregate_api_model_routes, delete_model_catalog_entry,
-        managed_catalog_to_models_response, merge_managed_model_catalog, merge_models_response,
-        normalize_managed_model_catalog, normalize_models_response,
-        prune_unedited_remote_model_catalog_entries_missing_from_remote,
-        read_managed_model_catalog_from_storage, read_managed_model_routing_from_storage,
-        read_model_options_from_storage, save_managed_model_catalog_with_storage,
-        save_model_options_with_storage, sync_aggregate_api_source_models,
-        sync_aggregate_api_source_models_with_discovery, MODEL_SOURCE_KIND_CUSTOM,
-        MODEL_SOURCE_KIND_REMOTE, ROUTING_SOURCE_KIND_AGGREGATE_API,
-        ROUTING_SOURCE_KIND_OPENAI_ACCOUNT,
-    };
-    use codexmanager_core::rpc::types::{
-        ManagedModelCatalogEntry, ManagedModelCatalogResult, ModelInfo, ModelsResponse,
-    };
-
-    fn insert_test_account(storage: &Storage, id: &str) {
-        let now = now_ts();
-        storage
-            .insert_account(&Account {
-                id: id.to_string(),
-                label: id.to_string(),
-                issuer: "issuer".to_string(),
-                chatgpt_account_id: Some(id.to_string()),
-                workspace_id: None,
-                group_name: None,
-                sort: 0,
-                status: "active".to_string(),
-                created_at: now,
-                updated_at: now,
-            })
-            .expect("insert account");
-    }
-
-    fn insert_test_aggregate_api(storage: &Storage, id: &str, status: &str) {
-        let now = now_ts();
-        storage
-            .insert_aggregate_api(&AggregateApi {
-                id: id.to_string(),
-                provider_type: "codex".to_string(),
-                supplier_name: Some(id.to_string()),
-                sort: 0,
-                url: format!("https://{id}.example/v1"),
-                auth_type: "apikey".to_string(),
-                auth_params_json: None,
-                action: None,
-                model_override: None,
-                status: status.to_string(),
-                created_at: now,
-                updated_at: now,
-                last_test_at: None,
-                last_test_status: None,
-                last_test_error: None,
-                balance_query_enabled: false,
-                balance_query_template: None,
-                balance_query_base_url: None,
-                balance_query_user_id: None,
-                balance_query_config_json: None,
-                last_balance_at: None,
-                last_balance_status: None,
-                last_balance_error: None,
-                last_balance_json: None,
-            })
-            .expect("insert aggregate api");
-    }
-
-    fn seed_platform_catalog(storage: &Storage, slugs: &[&str]) {
-        let payload = ManagedModelCatalogResult {
-            items: slugs
-                .iter()
-                .enumerate()
-                .map(|(index, slug)| ManagedModelCatalogEntry {
-                    model: ModelInfo {
-                        slug: (*slug).to_string(),
-                        display_name: (*slug).to_string(),
-                        supported_in_api: true,
-                        visibility: Some("list".to_string()),
-                        ..Default::default()
-                    },
-                    source_kind: MODEL_SOURCE_KIND_REMOTE.to_string(),
-                    user_edited: false,
-                    sort_index: index as i64,
-                    updated_at: 0,
-                })
-                .collect(),
-            extra: BTreeMap::new(),
-        };
-        save_managed_model_catalog_with_storage(storage, &payload).expect("seed platform catalog");
-    }
-
-    fn model_catalog_record(slug: &str) -> ModelCatalogModelRecord {
-        ModelCatalogModelRecord {
-            scope: "default".to_string(),
-            slug: slug.to_string(),
-            display_name: slug.to_string(),
-            source_kind: MODEL_SOURCE_KIND_REMOTE.to_string(),
-            user_edited: false,
-            description: None,
-            default_reasoning_level: None,
-            shell_type: None,
-            visibility: Some("list".to_string()),
-            supported_in_api: Some(true),
-            priority: Some(0),
-            availability_nux_json: None,
-            upgrade_json: None,
-            base_instructions: None,
-            model_messages_json: None,
-            supports_reasoning_summaries: None,
-            default_reasoning_summary: None,
-            support_verbosity: None,
-            default_verbosity_json: None,
-            apply_patch_tool_type: None,
-            web_search_tool_type: None,
-            truncation_mode: None,
-            truncation_limit: None,
-            truncation_extra_json: None,
-            supports_parallel_tool_calls: None,
-            supports_image_detail_original: None,
-            context_window: None,
-            auto_compact_token_limit: None,
-            effective_context_window_percent: None,
-            minimal_client_version_json: None,
-            supports_search_tool: None,
-            extra_json: "{}".to_string(),
-            sort_index: 0,
-            updated_at: now_ts(),
-        }
-    }
-
-    #[test]
-    fn normalize_models_response_keeps_full_model_metadata() {
-        let response = ModelsResponse {
-            models: vec![
-                serde_json::from_value(json!({
-                    "slug": "gpt-5",
-                    "display_name": "GPT-5",
-                    "supported_in_api": true,
-                    "visibility": "list",
-                    "supported_reasoning_levels": [
-                        { "effort": "medium", "description": "balanced" }
-                    ]
-                }))
-                .expect("parse model"),
-                ModelInfo {
-                    slug: " ".to_string(),
-                    display_name: String::new(),
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        };
-
-        let normalized = normalize_models_response(response);
-        assert_eq!(normalized.models.len(), 1);
-        assert_eq!(normalized.models[0].slug, "gpt-5");
-        assert_eq!(normalized.models[0].display_name, "GPT-5");
-        assert!(normalized.models[0].supported_in_api);
-        assert_eq!(normalized.models[0].supported_reasoning_levels.len(), 1);
-    }
-
-    #[test]
-    fn normalize_models_response_maps_hidden_visibility_to_hide() {
-        let response = ModelsResponse {
-            models: vec![serde_json::from_value(json!({
-                "slug": "gpt-5.4-mini",
-                "display_name": "GPT-5.4-Mini",
-                "supported_in_api": true,
-                "visibility": "hidden"
-            }))
-            .expect("parse model")],
-            ..Default::default()
-        };
-
-        let normalized = normalize_models_response(response);
-        assert_eq!(normalized.models.len(), 1);
-        assert_eq!(normalized.models[0].visibility.as_deref(), Some("hide"));
-    }
-
-    #[test]
-    fn merge_models_response_updates_existing_without_removing_cached_fields() {
-        let cached = ModelsResponse {
-            models: vec![
-                ModelInfo {
-                    slug: "gpt-5".to_string(),
-                    display_name: "GPT-5".to_string(),
-                    description: Some("cached description".to_string()),
-                    supported_in_api: true,
-                    priority: 200,
-                    input_modalities: vec!["text".to_string(), "image".to_string()],
-                    additional_speed_tiers: vec!["fast".to_string()],
-                    supported_reasoning_levels: vec![serde_json::from_value(json!({
-                        "effort": "medium",
-                        "description": "balanced"
-                    }))
-                    .expect("reasoning preset")],
-                    ..Default::default()
-                },
-                ModelInfo {
-                    slug: "gpt-legacy".to_string(),
-                    display_name: "GPT Legacy".to_string(),
-                    supported_in_api: true,
-                    ..Default::default()
-                },
-            ],
-            extra: BTreeMap::from([("etag".to_string(), json!("cached"))]),
-        };
-        let incoming = ModelsResponse {
-            models: vec![
-                ModelInfo {
-                    slug: "gpt-5".to_string(),
-                    display_name: "GPT-5 New".to_string(),
-                    supported_in_api: false,
-                    supported_reasoning_levels: vec![serde_json::from_value(json!({
-                        "effort": "high",
-                        "description": "deeper"
-                    }))
-                    .expect("reasoning preset")],
-                    visibility: Some("list".to_string()),
-                    additional_speed_tiers: vec!["turbo".to_string()],
-                    ..Default::default()
-                },
-                ModelInfo {
-                    slug: "gpt-new".to_string(),
-                    display_name: "GPT New".to_string(),
-                    supported_in_api: true,
-                    ..Default::default()
-                },
-            ],
-            extra: BTreeMap::from([("etag".to_string(), json!("fresh"))]),
-        };
-
-        let merged = merge_models_response(cached, incoming);
-        assert_eq!(
-            merged
-                .models
-                .iter()
-                .map(|model| model.slug.as_str())
-                .collect::<Vec<_>>(),
-            vec!["gpt-5", "gpt-new", "gpt-legacy"]
-        );
-        assert_eq!(merged.models[0].display_name, "GPT-5 New");
-        assert_eq!(
-            merged.models[0].description.as_deref(),
-            Some("cached description")
-        );
-        assert!(merged.models[0].supported_in_api);
-        assert_eq!(merged.models[0].priority, 200);
-        assert_eq!(
-            merged.models[0].input_modalities,
-            vec!["text".to_string(), "image".to_string()]
-        );
-        assert_eq!(
-            merged.models[0].additional_speed_tiers,
-            vec!["turbo".to_string(), "fast".to_string()]
-        );
-        assert_eq!(merged.models[0].supported_reasoning_levels.len(), 2);
-        assert_eq!(
-            merged.extra.get("etag").and_then(Value::as_str),
-            Some("fresh")
-        );
-    }
-
-    #[test]
-    fn normalize_models_response_keeps_codex_image_model_from_remote() {
-        let response = ModelsResponse {
-            models: vec![
-                ModelInfo {
-                    slug: "gpt-5.4-mini".to_string(),
-                    display_name: "GPT-5.4 Mini".to_string(),
-                    supported_in_api: true,
-                    ..Default::default()
-                },
-                ModelInfo {
-                    slug: "gpt-image-2".to_string(),
-                    display_name: "GPT Image 2".to_string(),
-                    supported_in_api: true,
-                    ..Default::default()
-                },
-            ],
-            extra: BTreeMap::from([("etag".to_string(), json!("cached"))]),
-        };
-
-        let normalized = normalize_models_response(response);
-
-        assert_eq!(
-            normalized
-                .models
-                .iter()
-                .map(|model| model.slug.as_str())
-                .collect::<Vec<_>>(),
-            vec!["gpt-5.4-mini", "gpt-image-2"]
-        );
-        assert_eq!(
-            normalized.extra.get("etag").and_then(Value::as_str),
-            Some("cached")
-        );
-    }
-
-    #[test]
-    fn normalize_managed_catalog_keeps_codex_image_model() {
-        let catalog = ManagedModelCatalogResult {
-            items: vec![
-                ManagedModelCatalogEntry {
-                    model: ModelInfo {
-                        slug: "gpt-5.4-mini".to_string(),
-                        display_name: "GPT-5.4 Mini".to_string(),
-                        supported_in_api: true,
-                        ..Default::default()
-                    },
-                    source_kind: MODEL_SOURCE_KIND_REMOTE.to_string(),
-                    user_edited: false,
-                    sort_index: 0,
-                    updated_at: 123,
-                },
-                ManagedModelCatalogEntry {
-                    model: ModelInfo {
-                        slug: "gpt-image-2".to_string(),
-                        display_name: "GPT Image 2".to_string(),
-                        supported_in_api: true,
-                        ..Default::default()
-                    },
-                    source_kind: MODEL_SOURCE_KIND_CUSTOM.to_string(),
-                    user_edited: true,
-                    sort_index: 1,
-                    updated_at: 123,
-                },
-            ],
-            extra: BTreeMap::from([("etag".to_string(), json!("cached"))]),
-        };
-
-        let normalized = normalize_managed_model_catalog(catalog);
-        let response = managed_catalog_to_models_response(&normalized);
-
-        assert_eq!(normalized.items.len(), 2);
-        assert_eq!(normalized.items[0].model.slug, "gpt-5.4-mini");
-        assert_eq!(normalized.items[1].model.slug, "gpt-image-2");
-        assert_eq!(response.models.len(), 2);
-        assert_eq!(response.models[0].slug, "gpt-5.4-mini");
-        assert_eq!(response.models[1].slug, "gpt-image-2");
-    }
-
-    #[test]
-    fn auto_platform_model_keeps_codex_image_model_from_source() {
-        let now = now_ts();
-        let source_model = ModelSourceModel {
-            source_kind: ROUTING_SOURCE_KIND_OPENAI_ACCOUNT.to_string(),
-            source_id: "acc-image".to_string(),
-            display_name: Some("GPT Image 2".to_string()),
-            upstream_model: "gpt-image-2".to_string(),
-            status: "available".to_string(),
-            discovery_kind: "synced".to_string(),
-            last_synced_at: Some(now),
-            extra_json: "{}".to_string(),
-            created_at: now,
-            updated_at: now,
-        };
-
-        let model =
-            auto_platform_model_from_source_model(&source_model).expect("auto platform model");
-        assert_eq!(model.slug, "gpt-image-2");
-    }
-
-    #[test]
-    fn read_model_options_from_storage_reads_structured_catalog() {
-        let storage = Storage::open_in_memory().expect("open storage");
-        storage.init().expect("init storage");
-        let payload = ModelsResponse {
-            models: vec![serde_json::from_value(json!({
-                "slug": "gpt-5.4",
-                "display_name": "GPT-5.4",
-                "description": "Latest frontier model",
-                "supported_in_api": true,
-                "supported_reasoning_levels": [
-                    { "effort": "medium", "description": "balanced" }
-                ],
-                "input_modalities": ["text", "image"],
-                "available_in_plans": ["pro", "team"]
-            }))
-            .expect("parse model")],
-            extra: BTreeMap::from([("etag".to_string(), json!("legacy"))]),
-        };
-        save_model_options_with_storage(&storage, &payload).expect("seed structured catalog");
-
-        let response = read_model_options_from_storage(&storage).expect("read models");
-        assert_eq!(response.models.len(), 1);
-        assert_eq!(response.models[0].slug, "gpt-5.4");
-        assert_eq!(
-            response.extra.get("etag").and_then(Value::as_str),
-            Some("legacy")
-        );
-
-        let scope = storage
-            .get_model_catalog_scope("default")
-            .expect("read scope")
-            .expect("scope exists");
-        assert_eq!(
-            serde_json::from_str::<BTreeMap<String, Value>>(&scope.extra_json)
-                .expect("parse scope extra")
-                .get("etag")
-                .and_then(Value::as_str),
-            Some("legacy")
-        );
-        let models = storage
-            .list_model_catalog_models("default")
-            .expect("list model rows");
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0].display_name, "GPT-5.4");
-        assert_eq!(
-            models[0].description.as_deref(),
-            Some("Latest frontier model")
-        );
-        let reasoning_levels = storage
-            .list_model_catalog_reasoning_levels("default")
-            .expect("list reasoning levels");
-        assert_eq!(reasoning_levels.len(), 1);
-        assert_eq!(reasoning_levels[0].effort, "medium");
-        let plans = storage
-            .list_model_catalog_available_in_plans("default")
-            .expect("list plans");
-        assert_eq!(
-            plans
-                .iter()
-                .map(|item| item.value.as_str())
-                .collect::<Vec<_>>(),
-            vec!["pro", "team"]
-        );
-    }
-
-    #[test]
-    fn managed_catalog_save_prunes_stale_default_model_group_models() {
-        let storage = Storage::open_in_memory().expect("open storage");
-        storage.init().expect("init storage");
-        let now = now_ts();
-        storage
-            .replace_model_group_models(
-                "mg_default",
-                &[ModelGroupModel {
-                    group_id: "mg_default".to_string(),
-                    platform_model_slug: "gpt-stale".to_string(),
-                    enabled: true,
-                    rate_multiplier_millis: None,
-                    billing_model_slug: None,
-                    note: Some("stale".to_string()),
-                    created_at: now,
-                    updated_at: now,
-                }],
-            )
-            .expect("seed stale default model group model");
-
-        seed_platform_catalog(&storage, &["gpt-current"]);
-
-        let slugs = storage
-            .list_model_group_models_for_group("mg_default")
-            .expect("list default model group models")
-            .into_iter()
-            .map(|model| model.platform_model_slug)
-            .collect::<Vec<_>>();
-        assert_eq!(slugs, vec!["gpt-current"]);
-    }
-
-    #[test]
-    fn managed_catalog_save_preserves_catalog_rows_absent_from_payload() {
-        let storage = Storage::open_in_memory().expect("open storage");
-        storage.init().expect("init storage");
-        seed_platform_catalog(&storage, &["gpt-old"]);
-
-        seed_platform_catalog(&storage, &["gpt-current"]);
-
-        let mut catalog_slugs = storage
-            .list_model_catalog_models("default")
-            .expect("list catalog")
-            .into_iter()
-            .map(|model| model.slug)
-            .collect::<Vec<_>>();
-        catalog_slugs.sort();
-        let mut group_slugs = storage
-            .list_model_group_models_for_group("mg_default")
-            .expect("list default model group models")
-            .into_iter()
-            .map(|model| model.platform_model_slug)
-            .collect::<Vec<_>>();
-        group_slugs.sort();
-        assert_eq!(catalog_slugs, vec!["gpt-current", "gpt-old"]);
-        assert_eq!(group_slugs, vec!["gpt-current", "gpt-old"]);
-    }
-
-    #[test]
-    fn delete_model_catalog_entry_removes_model_group_and_platform_source_routes() {
-        let storage = Storage::open_in_memory().expect("open storage");
-        storage.init().expect("init storage");
-        seed_platform_catalog(&storage, &["gpt-delete"]);
-        storage
-            .upsert_discovered_model_source_models(
-                ROUTING_SOURCE_KIND_OPENAI_ACCOUNT,
-                "acc-delete",
-                &["gpt-delete".to_string()],
-                "synced",
-            )
-            .expect("seed source model");
-        let now = now_ts();
-        storage
-            .upsert_model_source_mapping(&ModelSourceMapping {
-                id: "mapping-delete".to_string(),
-                platform_model_slug: "gpt-delete".to_string(),
-                source_kind: ROUTING_SOURCE_KIND_OPENAI_ACCOUNT.to_string(),
-                source_id: "acc-delete".to_string(),
-                upstream_model: "gpt-delete".to_string(),
-                enabled: true,
-                priority: 0,
-                weight: 1,
-                billing_model_slug: None,
-                created_at: now,
-                updated_at: now,
-            })
-            .expect("seed mapping");
-        storage
-            .upsert_model_source_mapping(&ModelSourceMapping {
-                id: "mapping-wrapper".to_string(),
-                platform_model_slug: "custom-wrapper".to_string(),
-                source_kind: ROUTING_SOURCE_KIND_OPENAI_ACCOUNT.to_string(),
-                source_id: "acc-delete".to_string(),
-                upstream_model: "gpt-delete".to_string(),
-                enabled: true,
-                priority: 0,
-                weight: 1,
-                billing_model_slug: None,
-                created_at: now,
-                updated_at: now,
-            })
-            .expect("seed wrapper mapping");
-
-        delete_model_catalog_entry(&storage, "gpt-delete").expect("delete catalog entry");
-
-        assert!(storage
-            .list_model_catalog_models("default")
-            .expect("list catalog")
-            .is_empty());
-        assert!(storage
-            .list_model_group_models_for_group("mg_default")
-            .expect("list default model group models")
-            .is_empty());
-        let remaining_source_models = storage
-            .list_model_source_models(Some(ROUTING_SOURCE_KIND_OPENAI_ACCOUNT), Some("acc-delete"))
-            .expect("list source models")
-            .into_iter()
-            .map(|model| model.upstream_model)
-            .collect::<Vec<_>>();
-        assert_eq!(remaining_source_models, vec!["gpt-delete"]);
-        assert!(storage
-            .list_model_source_mappings(Some("gpt-delete"))
-            .expect("list mappings")
-            .is_empty());
-        let remaining_mapping_slugs = storage
-            .list_model_source_mappings(None)
-            .expect("list all mappings")
-            .into_iter()
-            .map(|mapping| mapping.platform_model_slug)
-            .collect::<Vec<_>>();
-        assert_eq!(remaining_mapping_slugs, vec!["custom-wrapper"]);
-    }
-
-    #[test]
-    fn read_managed_catalog_preserves_existing_codex_image_model_rows() {
-        let storage = Storage::open_in_memory().expect("open storage");
-        storage.init().expect("init storage");
-        storage
-            .upsert_model_catalog_models(&[model_catalog_record("gpt-image-2")])
-            .expect("seed image catalog row");
-
-        assert!(storage
-            .list_model_catalog_models("default")
-            .expect("list catalog before read")
-            .iter()
-            .any(|model| model.slug == "gpt-image-2"));
-        assert!(storage
-            .list_model_group_models_for_group("mg_default")
-            .expect("list default model group models before read")
-            .iter()
-            .any(|model| model.platform_model_slug == "gpt-image-2"));
-
-        let response =
-            read_managed_model_catalog_from_storage(&storage).expect("read managed catalog");
-
-        assert_eq!(response.items.len(), 1);
-        assert_eq!(response.items[0].model.slug, "gpt-image-2");
-        assert!(storage
-            .list_model_catalog_models("default")
-            .expect("list catalog after read")
-            .iter()
-            .any(|model| model.slug == "gpt-image-2"));
-        assert!(storage
-            .list_model_group_models_for_group("mg_default")
-            .expect("list default model group models after read")
-            .iter()
-            .any(|model| model.platform_model_slug == "gpt-image-2"));
-    }
-
-    #[test]
-    fn managed_catalog_round_trip_preserves_source_kind_and_user_overrides() {
-        let storage = Storage::open_in_memory().expect("open storage");
-        storage.init().expect("init storage");
-        let payload = ManagedModelCatalogResult {
-            items: vec![ManagedModelCatalogEntry {
-                model: serde_json::from_value(json!({
-                    "slug": "gpt-5.4",
-                    "display_name": "GPT-5.4 Custom",
-                    "description": "customized locally",
-                    "supported_in_api": true,
-                    "input_modalities": ["text", "image"]
-                }))
-                .expect("parse managed model"),
-                source_kind: MODEL_SOURCE_KIND_CUSTOM.to_string(),
-                user_edited: true,
-                sort_index: 9,
-                updated_at: 1_770_000_123,
-            }],
-            extra: BTreeMap::from([("etag".to_string(), json!("managed"))]),
-        };
-
-        save_managed_model_catalog_with_storage(&storage, &payload)
-            .expect("save managed model catalog");
-
-        let response =
-            read_managed_model_catalog_from_storage(&storage).expect("read managed model catalog");
-        assert_eq!(response.items.len(), 1);
-        assert_eq!(response.items[0].model.slug, "gpt-5.4");
-        assert_eq!(response.items[0].source_kind, MODEL_SOURCE_KIND_CUSTOM);
-        assert!(response.items[0].user_edited);
-        assert_eq!(response.items[0].sort_index, 9);
-        assert_eq!(
-            response.extra.get("etag").and_then(Value::as_str),
-            Some("managed")
-        );
-    }
-
-    #[test]
-    fn merge_managed_catalog_preserves_user_edited_entries_when_remote_refreshes() {
-        let cached = ManagedModelCatalogResult {
-            items: vec![ManagedModelCatalogEntry {
-                model: serde_json::from_value(json!({
-                    "slug": "gpt-5.4",
-                    "display_name": "GPT-5.4 Local",
-                    "description": "keep local override",
-                    "supported_in_api": true
-                }))
-                .expect("parse cached model"),
-                source_kind: MODEL_SOURCE_KIND_REMOTE.to_string(),
-                user_edited: true,
-                sort_index: 3,
-                updated_at: 55,
-            }],
-            extra: BTreeMap::new(),
-        };
-        let incoming = ModelsResponse {
-            models: vec![serde_json::from_value(json!({
-                "slug": "gpt-5.4",
-                "display_name": "GPT-5.4 Remote",
-                "description": "remote version",
-                "supported_in_api": true
-            }))
-            .expect("parse incoming model")],
-            extra: BTreeMap::new(),
-        };
-
-        let merged = merge_managed_model_catalog(cached, incoming);
-        assert_eq!(merged.items.len(), 1);
-        assert_eq!(merged.items[0].model.display_name, "GPT-5.4 Local");
-        assert_eq!(
-            merged.items[0].model.description.as_deref(),
-            Some("keep local override")
-        );
-        assert_eq!(merged.items[0].source_kind, MODEL_SOURCE_KIND_REMOTE);
-        assert!(merged.items[0].user_edited);
-    }
-
-    #[test]
-    fn merge_managed_catalog_preserves_unedited_remote_entries_missing_from_remote() {
-        let cached = ManagedModelCatalogResult {
-            items: vec![
-                ManagedModelCatalogEntry {
-                    model: serde_json::from_value(json!({
-                        "slug": "gpt-stale",
-                        "display_name": "GPT Stale",
-                        "supported_in_api": true
-                    }))
-                    .expect("parse stale model"),
-                    source_kind: MODEL_SOURCE_KIND_REMOTE.to_string(),
-                    user_edited: false,
-                    sort_index: 0,
-                    updated_at: 10,
-                },
-                ManagedModelCatalogEntry {
-                    model: serde_json::from_value(json!({
-                        "slug": "gpt-custom",
-                        "display_name": "GPT Custom",
-                        "supported_in_api": true
-                    }))
-                    .expect("parse custom model"),
-                    source_kind: MODEL_SOURCE_KIND_CUSTOM.to_string(),
-                    user_edited: false,
-                    sort_index: 1,
-                    updated_at: 11,
-                },
-            ],
-            extra: BTreeMap::new(),
-        };
-        let incoming = ModelsResponse {
-            models: vec![serde_json::from_value(json!({
-                "slug": "gpt-current",
-                "display_name": "GPT Current",
-                "supported_in_api": true
-            }))
-            .expect("parse incoming model")],
-            extra: BTreeMap::new(),
-        };
-
-        let merged = merge_managed_model_catalog(cached, incoming);
-
-        assert_eq!(
-            merged
-                .items
-                .iter()
-                .map(|item| item.model.slug.as_str())
-                .collect::<Vec<_>>(),
-            vec!["gpt-current", "gpt-stale", "gpt-custom"]
-        );
-    }
-
-    #[test]
-    fn prune_stale_remote_models_only_deletes_unedited_remote_entries() {
-        let storage = Storage::open_in_memory().expect("open storage");
-        storage.init().expect("init storage");
-        let payload = ManagedModelCatalogResult {
-            items: vec![
-                ManagedModelCatalogEntry {
-                    model: serde_json::from_value(json!({
-                        "slug": "gpt-current",
-                        "display_name": "GPT Current",
-                        "supported_in_api": true
-                    }))
-                    .expect("parse current model"),
-                    source_kind: MODEL_SOURCE_KIND_REMOTE.to_string(),
-                    user_edited: false,
-                    sort_index: 0,
-                    updated_at: 10,
-                },
-                ManagedModelCatalogEntry {
-                    model: serde_json::from_value(json!({
-                        "slug": "gpt-stale-remote",
-                        "display_name": "GPT Stale Remote",
-                        "supported_in_api": true
-                    }))
-                    .expect("parse stale remote model"),
-                    source_kind: MODEL_SOURCE_KIND_REMOTE.to_string(),
-                    user_edited: false,
-                    sort_index: 1,
-                    updated_at: 11,
-                },
-                ManagedModelCatalogEntry {
-                    model: serde_json::from_value(json!({
-                        "slug": "gpt-stale-edited",
-                        "display_name": "GPT Stale Edited",
-                        "supported_in_api": true
-                    }))
-                    .expect("parse stale edited model"),
-                    source_kind: MODEL_SOURCE_KIND_REMOTE.to_string(),
-                    user_edited: true,
-                    sort_index: 2,
-                    updated_at: 12,
-                },
-                ManagedModelCatalogEntry {
-                    model: serde_json::from_value(json!({
-                        "slug": "gpt-custom",
-                        "display_name": "GPT Custom",
-                        "supported_in_api": true
-                    }))
-                    .expect("parse custom model"),
-                    source_kind: MODEL_SOURCE_KIND_CUSTOM.to_string(),
-                    user_edited: false,
-                    sort_index: 3,
-                    updated_at: 13,
-                },
-            ],
-            extra: BTreeMap::new(),
-        };
-        save_managed_model_catalog_with_storage(&storage, &payload)
-            .expect("seed managed model catalog");
-
-        let remote = ModelsResponse {
-            models: vec![serde_json::from_value(json!({
-                "slug": "gpt-current",
-                "display_name": "GPT Current",
-                "supported_in_api": true
-            }))
-            .expect("parse remote model")],
-            extra: BTreeMap::new(),
-        };
-        prune_unedited_remote_model_catalog_entries_missing_from_remote(&storage, &remote)
-            .expect("prune stale remote models");
-
-        let catalog =
-            read_managed_model_catalog_from_storage(&storage).expect("read managed catalog");
-        assert_eq!(
-            catalog
-                .items
-                .iter()
-                .map(|item| item.model.slug.as_str())
-                .collect::<Vec<_>>(),
-            vec!["gpt-current", "gpt-stale-edited", "gpt-custom"]
-        );
-    }
-
-    #[test]
-    fn account_pool_bootstrap_links_catalog_models_on_first_load() {
-        let storage = Storage::open_in_memory().expect("open storage");
-        storage.init().expect("init storage");
-        insert_test_account(&storage, "acc-auto");
-        seed_platform_catalog(&storage, &["gpt-auto"]);
-
-        bootstrap_account_pool_model_routes(&storage, false).expect("bootstrap account routes");
-
-        let source_models = storage
-            .list_model_source_models(Some(ROUTING_SOURCE_KIND_OPENAI_ACCOUNT), Some("acc-auto"))
-            .expect("list source models");
-        assert!(source_models
-            .iter()
-            .any(|model| model.upstream_model == "gpt-auto"));
-
-        let mappings = storage
-            .list_enabled_model_source_mappings_for_platform("gpt-auto")
-            .expect("list mappings");
-        assert_eq!(mappings.len(), 1);
-        assert_eq!(mappings[0].source_kind, ROUTING_SOURCE_KIND_OPENAI_ACCOUNT);
-        assert_eq!(mappings[0].source_id, "acc-auto");
-        assert_eq!(mappings[0].upstream_model, "gpt-auto");
-    }
-
-    #[test]
-    fn account_pool_bootstrap_links_new_account_after_initial_sync() {
-        let storage = Storage::open_in_memory().expect("open storage");
-        storage.init().expect("init storage");
-        insert_test_account(&storage, "acc-first");
-        seed_platform_catalog(&storage, &["gpt-auto"]);
-
-        bootstrap_account_pool_model_routes(&storage, false).expect("bootstrap first account");
-        insert_test_account(&storage, "acc-second");
-        bootstrap_account_pool_model_routes(&storage, false).expect("bootstrap second account");
-
-        let mut source_ids = storage
-            .list_enabled_model_source_mappings_for_platform("gpt-auto")
-            .expect("list mappings")
-            .into_iter()
-            .map(|mapping| mapping.source_id)
-            .collect::<Vec<_>>();
-        source_ids.sort();
-        assert_eq!(
-            source_ids,
-            vec!["acc-first".to_string(), "acc-second".to_string()]
-        );
-    }
-
-    #[test]
-    fn account_pool_bootstrap_fills_missing_mappings_for_existing_source() {
-        let storage = Storage::open_in_memory().expect("open storage");
-        storage.init().expect("init storage");
-        insert_test_account(&storage, "acc-expand");
-        seed_platform_catalog(&storage, &["gpt-old"]);
-
-        bootstrap_account_pool_model_routes(&storage, false).expect("bootstrap initial catalog");
-        seed_platform_catalog(&storage, &["gpt-old", "gpt-new"]);
-        bootstrap_account_pool_model_routes(&storage, false).expect("bootstrap expanded catalog");
-
-        let mappings = storage
-            .list_enabled_model_source_mappings_for_platform("gpt-new")
-            .expect("list new mappings");
-        assert_eq!(mappings.len(), 1);
-        assert_eq!(mappings[0].source_kind, ROUTING_SOURCE_KIND_OPENAI_ACCOUNT);
-        assert_eq!(mappings[0].source_id, "acc-expand");
-        assert_eq!(mappings[0].upstream_model, "gpt-new");
-    }
-
-    #[test]
-    fn account_pool_bootstrap_prunes_stale_account_source_routes() {
-        let storage = Storage::open_in_memory().expect("open storage");
-        storage.init().expect("init storage");
-        seed_platform_catalog(&storage, &["gpt-stale"]);
-        storage
-            .upsert_discovered_model_source_models(
-                ROUTING_SOURCE_KIND_OPENAI_ACCOUNT,
-                "acc-stale",
-                &["gpt-stale".to_string()],
-                "synced",
-            )
-            .expect("seed stale source model");
-        let now = now_ts();
-        storage
-            .upsert_model_source_mapping(&ModelSourceMapping {
-                id: "mapping-stale".to_string(),
-                platform_model_slug: "gpt-stale".to_string(),
-                source_kind: ROUTING_SOURCE_KIND_OPENAI_ACCOUNT.to_string(),
-                source_id: "acc-stale".to_string(),
-                upstream_model: "gpt-stale".to_string(),
-                enabled: true,
-                priority: 0,
-                weight: 1,
-                billing_model_slug: None,
-                created_at: now,
-                updated_at: now,
-            })
-            .expect("seed stale mapping");
-
-        bootstrap_account_pool_model_routes(&storage, false).expect("bootstrap account routes");
-
-        assert!(storage
-            .list_model_source_models(Some(ROUTING_SOURCE_KIND_OPENAI_ACCOUNT), Some("acc-stale"))
-            .expect("list source models")
-            .is_empty());
-        assert!(storage
-            .list_model_source_mappings(Some("gpt-stale"))
-            .expect("list mappings")
-            .is_empty());
-    }
-
-    #[test]
-    fn account_pool_auto_association_creates_missing_platform_model() {
-        let storage = Storage::open_in_memory().expect("open storage");
-        storage.init().expect("init storage");
-        storage
-            .upsert_discovered_model_source_models(
-                ROUTING_SOURCE_KIND_OPENAI_ACCOUNT,
-                "acc-source",
-                &["vendor-new".to_string()],
-                "synced",
-            )
-            .expect("seed source model");
-
-        auto_associate_source_models(
-            &storage,
-            ROUTING_SOURCE_KIND_OPENAI_ACCOUNT,
-            "acc-source",
-            true,
-        )
-        .expect("auto associate");
-
-        let catalog =
-            read_managed_model_catalog_from_storage(&storage).expect("read platform catalog");
-        assert!(catalog
-            .items
-            .iter()
-            .any(|item| item.model.slug == "vendor-new" && item.model.supported_in_api));
-
-        let mappings = storage
-            .list_enabled_model_source_mappings_for_platform("vendor-new")
-            .expect("list mappings");
-        assert_eq!(mappings.len(), 1);
-        assert_eq!(mappings[0].source_kind, ROUTING_SOURCE_KIND_OPENAI_ACCOUNT);
-        assert_eq!(mappings[0].source_id, "acc-source");
-    }
-
-    #[test]
-    fn aggregate_auto_association_creates_missing_platform_models() {
-        let storage = Storage::open_in_memory().expect("open storage");
-        storage.init().expect("init storage");
-        seed_platform_catalog(&storage, &["gpt-known"]);
-        storage
-            .upsert_discovered_model_source_models(
-                ROUTING_SOURCE_KIND_AGGREGATE_API,
-                "agg-1",
-                &["gpt-known".to_string(), "vendor-only".to_string()],
-                "synced",
-            )
-            .expect("seed aggregate source models");
-
-        auto_associate_source_models(&storage, ROUTING_SOURCE_KIND_AGGREGATE_API, "agg-1", true)
-            .expect("auto associate");
-
-        let mappings = storage
-            .list_enabled_model_source_mappings_for_platform("gpt-known")
-            .expect("list known mappings");
-        assert_eq!(mappings.len(), 1);
-        assert_eq!(mappings[0].source_kind, ROUTING_SOURCE_KIND_AGGREGATE_API);
-        assert_eq!(mappings[0].source_id, "agg-1");
-        assert_eq!(mappings[0].upstream_model, "gpt-known");
-
-        let catalog =
-            read_managed_model_catalog_from_storage(&storage).expect("read platform catalog");
-        assert!(catalog
-            .items
-            .iter()
-            .any(|item| item.model.slug == "vendor-only" && item.model.supported_in_api));
-        let vendor_mappings = storage
-            .list_enabled_model_source_mappings_for_platform("vendor-only")
-            .expect("list vendor mappings");
-        assert_eq!(vendor_mappings.len(), 1);
-        assert_eq!(
-            vendor_mappings[0].source_kind,
-            ROUTING_SOURCE_KIND_AGGREGATE_API
-        );
-        assert_eq!(vendor_mappings[0].source_id, "agg-1");
-        assert_eq!(vendor_mappings[0].upstream_model, "vendor-only");
-    }
-
-    #[test]
-    fn aggregate_route_bootstrap_links_existing_source_models() {
-        let storage = Storage::open_in_memory().expect("open storage");
-        storage.init().expect("init storage");
-        insert_test_aggregate_api(&storage, "agg-bootstrap", "active");
-        storage
-            .upsert_discovered_model_source_models(
-                ROUTING_SOURCE_KIND_AGGREGATE_API,
-                "agg-bootstrap",
-                &["vendor-bootstrap".to_string()],
-                "synced",
-            )
-            .expect("seed aggregate source model");
-
-        bootstrap_aggregate_api_model_routes(&storage).expect("bootstrap aggregate routes");
-
-        let catalog =
-            read_managed_model_catalog_from_storage(&storage).expect("read platform catalog");
-        assert!(catalog
-            .items
-            .iter()
-            .any(|item| item.model.slug == "vendor-bootstrap"));
-        let mappings = storage
-            .list_enabled_model_source_mappings_for_platform("vendor-bootstrap")
-            .expect("list mappings");
-        assert_eq!(mappings.len(), 1);
-        assert_eq!(mappings[0].source_kind, ROUTING_SOURCE_KIND_AGGREGATE_API);
-        assert_eq!(mappings[0].source_id, "agg-bootstrap");
-    }
-
-    #[test]
-    fn managed_model_routing_read_bootstraps_aggregate_sources() {
-        let storage = Storage::open_in_memory().expect("open storage");
-        storage.init().expect("init storage");
-        insert_test_aggregate_api(&storage, "agg-routing", "active");
-        storage
-            .upsert_discovered_model_source_models(
-                ROUTING_SOURCE_KIND_AGGREGATE_API,
-                "agg-routing",
-                &["vendor-routing".to_string()],
-                "synced",
-            )
-            .expect("seed aggregate source model");
-
-        let result =
-            read_managed_model_routing_from_storage(&storage, false).expect("read routing");
-
-        assert!(result
-            .source_models
-            .iter()
-            .any(|item| item.source_kind == ROUTING_SOURCE_KIND_AGGREGATE_API
-                && item.source_id == "agg-routing"
-                && item.upstream_model == "vendor-routing"));
-        assert!(result.mappings.iter().any(|item| item.source_kind
-            == ROUTING_SOURCE_KIND_AGGREGATE_API
-            && item.source_id == "agg-routing"
-            && item.platform_model_slug == "vendor-routing"
-            && item.upstream_model == "vendor-routing"
-            && item.enabled));
-    }
-
-    #[test]
-    fn aggregate_source_sync_creates_platform_models_and_mappings() {
-        let storage = Storage::open_in_memory().expect("open storage");
-        storage.init().expect("init storage");
-        insert_test_aggregate_api(&storage, "agg-sync", "active");
-
-        sync_aggregate_api_source_models_with_discovery(&storage, Some("agg-sync"), |source_id| {
-            assert_eq!(source_id, "agg-sync");
-            Ok(vec!["vendor-sync".to_string()])
-        })
-        .expect("sync aggregate models");
-
-        let catalog =
-            read_managed_model_catalog_from_storage(&storage).expect("read platform catalog");
-        assert!(catalog
-            .items
-            .iter()
-            .any(|item| item.model.slug == "vendor-sync" && item.model.supported_in_api));
-        let mappings = storage
-            .list_enabled_model_source_mappings_for_platform("vendor-sync")
-            .expect("list mappings");
-        assert_eq!(mappings.len(), 1);
-        assert_eq!(mappings[0].source_kind, ROUTING_SOURCE_KIND_AGGREGATE_API);
-        assert_eq!(mappings[0].source_id, "agg-sync");
-    }
-
-    #[test]
-    fn aggregate_supplier_import_association_creates_platform_route() {
-        let storage = Storage::open_in_memory().expect("open storage");
-        storage.init().expect("init storage");
-        insert_test_aggregate_api(&storage, "agg-template", "active");
-        storage
-            .upsert_discovered_model_source_models(
-                ROUTING_SOURCE_KIND_AGGREGATE_API,
-                "agg-template",
-                &["vendor-template".to_string()],
-                "template",
-            )
-            .expect("seed template source model");
-
-        auto_associate_aggregate_api_source_models(&storage, "agg-template")
-            .expect("associate template import");
-
-        let catalog =
-            read_managed_model_catalog_from_storage(&storage).expect("read platform catalog");
-        assert!(catalog
-            .items
-            .iter()
-            .any(|item| item.model.slug == "vendor-template"));
-        let mappings = storage
-            .list_enabled_model_source_mappings_for_platform("vendor-template")
-            .expect("list mappings");
-        assert_eq!(mappings.len(), 1);
-        assert_eq!(mappings[0].source_kind, ROUTING_SOURCE_KIND_AGGREGATE_API);
-        assert_eq!(mappings[0].source_id, "agg-template");
-    }
-
-    #[test]
-    fn aggregate_bootstrap_preserves_disabled_mapping_state() {
-        let storage = Storage::open_in_memory().expect("open storage");
-        storage.init().expect("init storage");
-        insert_test_aggregate_api(&storage, "agg-disabled-mapping", "active");
-        storage
-            .upsert_discovered_model_source_models(
-                ROUTING_SOURCE_KIND_AGGREGATE_API,
-                "agg-disabled-mapping",
-                &["vendor-disabled".to_string()],
-                "synced",
-            )
-            .expect("seed aggregate source model");
-        let now = now_ts();
-        storage
-            .upsert_model_source_mapping(&ModelSourceMapping {
-                id: "mapping-aggregate-disabled".to_string(),
-                platform_model_slug: "vendor-disabled".to_string(),
-                source_kind: ROUTING_SOURCE_KIND_AGGREGATE_API.to_string(),
-                source_id: "agg-disabled-mapping".to_string(),
-                upstream_model: "vendor-disabled".to_string(),
-                enabled: false,
-                priority: 0,
-                weight: 1,
-                billing_model_slug: None,
-                created_at: now,
-                updated_at: now,
-            })
-            .expect("seed disabled mapping");
-
-        bootstrap_aggregate_api_model_routes(&storage).expect("bootstrap aggregate routes");
-
-        let mappings = storage
-            .list_model_source_mappings(Some("vendor-disabled"))
-            .expect("list mappings");
-        assert_eq!(mappings.len(), 1);
-        assert_eq!(mappings[0].id, "mapping-aggregate-disabled");
-        assert!(!mappings[0].enabled);
-    }
-
-    #[test]
-    fn aggregate_bootstrap_prunes_stale_source_routes() {
-        let storage = Storage::open_in_memory().expect("open storage");
-        storage.init().expect("init storage");
-        insert_test_aggregate_api(&storage, "agg-stale", "disabled");
-        seed_platform_catalog(&storage, &["vendor-stale"]);
-        storage
-            .upsert_discovered_model_source_models(
-                ROUTING_SOURCE_KIND_AGGREGATE_API,
-                "agg-stale",
-                &["vendor-stale".to_string()],
-                "synced",
-            )
-            .expect("seed aggregate source model");
-        let now = now_ts();
-        storage
-            .upsert_model_source_mapping(&ModelSourceMapping {
-                id: "mapping-aggregate-stale".to_string(),
-                platform_model_slug: "vendor-stale".to_string(),
-                source_kind: ROUTING_SOURCE_KIND_AGGREGATE_API.to_string(),
-                source_id: "agg-stale".to_string(),
-                upstream_model: "vendor-stale".to_string(),
-                enabled: true,
-                priority: 0,
-                weight: 1,
-                billing_model_slug: None,
-                created_at: now,
-                updated_at: now,
-            })
-            .expect("seed stale mapping");
-
-        bootstrap_aggregate_api_model_routes(&storage).expect("bootstrap aggregate routes");
-
-        assert!(storage
-            .list_model_source_models(Some(ROUTING_SOURCE_KIND_AGGREGATE_API), Some("agg-stale"))
-            .expect("list source models")
-            .is_empty());
-        assert!(storage
-            .list_model_source_mappings(Some("vendor-stale"))
-            .expect("list mappings")
-            .is_empty());
-    }
-
-    #[test]
-    fn bootstrap_aggregate_routes_cleans_orphan_auto_catalog_model() {
-        let storage = Storage::open_in_memory().expect("open storage");
-        storage.init().expect("init storage");
-        insert_test_aggregate_api(&storage, "agg-orphan", "disabled");
-        let now = now_ts();
-        storage
-            .upsert_model_source_model(&ModelSourceModel {
-                source_kind: ROUTING_SOURCE_KIND_AGGREGATE_API.to_string(),
-                source_id: "agg-orphan".to_string(),
-                upstream_model: "orphan-agg-model".to_string(),
-                display_name: Some("Orphan Aggregate Model".to_string()),
-                status: "available".to_string(),
-                discovery_kind: "synced".to_string(),
-                last_synced_at: Some(now),
-                extra_json: "{}".to_string(),
-                created_at: now,
-                updated_at: now,
-            })
-            .expect("seed source model");
-        save_managed_model_catalog_with_storage(
-            &storage,
-            &ManagedModelCatalogResult {
-                items: vec![ManagedModelCatalogEntry {
-                    model: ModelInfo {
-                        slug: "orphan-agg-model".to_string(),
-                        display_name: "Orphan Aggregate Model".to_string(),
-                        supported_in_api: true,
-                        visibility: Some("list".to_string()),
-                        input_modalities: vec!["text".to_string()],
-                        ..Default::default()
-                    },
-                    source_kind: MODEL_SOURCE_KIND_REMOTE.to_string(),
-                    user_edited: false,
-                    sort_index: 0,
-                    updated_at: now,
-                }],
-                extra: Default::default(),
-            },
-        )
-        .expect("seed catalog model");
-
-        bootstrap_aggregate_api_model_routes(&storage).expect("bootstrap aggregate routes");
-
-        let source_models = storage
-            .list_model_source_models(Some(ROUTING_SOURCE_KIND_AGGREGATE_API), Some("agg-orphan"))
-            .expect("list source models");
-        assert!(source_models.is_empty());
-
-        let catalog_after = read_managed_model_catalog_from_storage(&storage)
-            .expect("read catalog after bootstrap");
-        assert!(!catalog_after
-            .items
-            .iter()
-            .any(|item| item.model.slug == "orphan-agg-model"));
-    }
-
-    #[test]
-    fn bootstrap_aggregate_routes_keeps_unrelated_remote_catalog_model() {
-        let storage = Storage::open_in_memory().expect("open storage");
-        storage.init().expect("init storage");
-        insert_test_aggregate_api(&storage, "agg-orphan", "disabled");
-        let now = now_ts();
-        storage
-            .upsert_model_source_model(&ModelSourceModel {
-                source_kind: ROUTING_SOURCE_KIND_AGGREGATE_API.to_string(),
-                source_id: "agg-orphan".to_string(),
-                upstream_model: "orphan-agg-model".to_string(),
-                display_name: Some("Orphan Aggregate Model".to_string()),
-                status: "available".to_string(),
-                discovery_kind: "synced".to_string(),
-                last_synced_at: Some(now),
-                extra_json: "{}".to_string(),
-                created_at: now,
-                updated_at: now,
-            })
-            .expect("seed source model");
-        save_managed_model_catalog_with_storage(
-            &storage,
-            &ManagedModelCatalogResult {
-                items: vec![
-                    ManagedModelCatalogEntry {
-                        model: ModelInfo {
-                            slug: "orphan-agg-model".to_string(),
-                            display_name: "Orphan Aggregate Model".to_string(),
-                            supported_in_api: true,
-                            visibility: Some("list".to_string()),
-                            input_modalities: vec!["text".to_string()],
-                            ..Default::default()
-                        },
-                        source_kind: MODEL_SOURCE_KIND_REMOTE.to_string(),
-                        user_edited: false,
-                        sort_index: 0,
-                        updated_at: now,
-                    },
-                    ManagedModelCatalogEntry {
-                        model: ModelInfo {
-                            slug: "unrelated-remote-model".to_string(),
-                            display_name: "Unrelated Remote Model".to_string(),
-                            supported_in_api: true,
-                            visibility: Some("list".to_string()),
-                            input_modalities: vec!["text".to_string()],
-                            ..Default::default()
-                        },
-                        source_kind: MODEL_SOURCE_KIND_REMOTE.to_string(),
-                        user_edited: false,
-                        sort_index: 1,
-                        updated_at: now,
-                    },
-                ],
-                extra: Default::default(),
-            },
-        )
-        .expect("seed catalog models");
-
-        bootstrap_aggregate_api_model_routes(&storage).expect("bootstrap aggregate routes");
-
-        let catalog_after = read_managed_model_catalog_from_storage(&storage)
-            .expect("read catalog after bootstrap");
-        assert!(catalog_after
-            .items
-            .iter()
-            .any(|item| item.model.slug == "unrelated-remote-model"));
-        assert!(!catalog_after
-            .items
-            .iter()
-            .any(|item| item.model.slug == "orphan-agg-model"));
-    }
-
-    #[test]
-    fn aggregate_source_sync_cleans_orphan_auto_catalog_model_when_model_disappears() {
-        let storage = Storage::open_in_memory().expect("open storage");
-        storage.init().expect("init storage");
-        insert_test_aggregate_api(&storage, "agg-changing", "active");
-
-        sync_aggregate_api_source_models_with_discovery(
-            &storage,
-            Some("agg-changing"),
-            |source_id| {
-                assert_eq!(source_id, "agg-changing");
-                Ok(vec!["vendor-old".to_string()])
-            },
-        )
-        .expect("sync initial aggregate models");
-
-        let initial_catalog =
-            read_managed_model_catalog_from_storage(&storage).expect("read initial catalog");
-        assert!(initial_catalog
-            .items
-            .iter()
-            .any(|item| item.model.slug == "vendor-old"));
-        assert_eq!(
-            storage
-                .list_enabled_model_source_mappings_for_platform("vendor-old")
-                .expect("list initial mapping")
-                .len(),
-            1
-        );
-
-        sync_aggregate_api_source_models_with_discovery(
-            &storage,
-            Some("agg-changing"),
-            |source_id| {
-                assert_eq!(source_id, "agg-changing");
-                Ok(vec!["vendor-new".to_string()])
-            },
-        )
-        .expect("sync changed aggregate models");
-
-        let source_models = storage
-            .list_model_source_models(
-                Some(ROUTING_SOURCE_KIND_AGGREGATE_API),
-                Some("agg-changing"),
-            )
-            .expect("list source models");
-        assert!(!source_models
-            .iter()
-            .any(|item| item.upstream_model == "vendor-old"));
-        assert!(source_models
-            .iter()
-            .any(|item| item.upstream_model == "vendor-new"));
-        assert!(storage
-            .list_model_source_mappings(Some("vendor-old"))
-            .expect("list old mappings")
-            .is_empty());
-
-        let catalog_after =
-            read_managed_model_catalog_from_storage(&storage).expect("read catalog after sync");
-        assert!(!catalog_after
-            .items
-            .iter()
-            .any(|item| item.model.slug == "vendor-old"));
-        assert!(catalog_after
-            .items
-            .iter()
-            .any(|item| item.model.slug == "vendor-new"));
-        let new_mappings = storage
-            .list_enabled_model_source_mappings_for_platform("vendor-new")
-            .expect("list new mappings");
-        assert_eq!(new_mappings.len(), 1);
-        assert_eq!(new_mappings[0].source_id, "agg-changing");
-    }
-
-    #[test]
-    fn aggregate_source_sync_rejects_disabled_api() {
-        let storage = Storage::open_in_memory().expect("open storage");
-        storage.init().expect("init storage");
-        storage
-            .insert_aggregate_api(&codexmanager_core::storage::AggregateApi {
-                id: "agg-disabled".to_string(),
-                provider_type: "codex".to_string(),
-                supplier_name: Some("disabled".to_string()),
-                sort: 0,
-                url: "https://disabled.example/v1".to_string(),
-                auth_type: "apikey".to_string(),
-                auth_params_json: None,
-                action: None,
-                model_override: None,
-                status: "disabled".to_string(),
-                created_at: 0,
-                updated_at: 0,
-                last_test_at: None,
-                last_test_status: None,
-                last_test_error: None,
-                balance_query_enabled: false,
-                balance_query_template: None,
-                balance_query_base_url: None,
-                balance_query_user_id: None,
-                balance_query_config_json: None,
-                last_balance_at: None,
-                last_balance_status: None,
-                last_balance_error: None,
-                last_balance_json: None,
-            })
-            .expect("insert disabled aggregate api");
-
-        let err = sync_aggregate_api_source_models(&storage, Some("agg-disabled"))
-            .expect_err("disabled aggregate api should not sync");
-        assert!(err.contains("agg-disabled"));
-        assert!(err.contains("disabled"));
-    }
-
-    #[test]
-    fn auto_association_preserves_existing_source_mapping_state() {
-        let storage = Storage::open_in_memory().expect("open storage");
-        storage.init().expect("init storage");
-        seed_platform_catalog(&storage, &["gpt-disabled"]);
-        storage
-            .upsert_discovered_model_source_models(
-                ROUTING_SOURCE_KIND_OPENAI_ACCOUNT,
-                "acc-disabled",
-                &["gpt-disabled".to_string()],
-                "synced",
-            )
-            .expect("seed source model");
-        let now = now_ts();
-        storage
-            .upsert_model_source_mapping(&ModelSourceMapping {
-                id: "mapping-disabled".to_string(),
-                platform_model_slug: "gpt-disabled".to_string(),
-                source_kind: ROUTING_SOURCE_KIND_OPENAI_ACCOUNT.to_string(),
-                source_id: "acc-disabled".to_string(),
-                upstream_model: "gpt-disabled".to_string(),
-                enabled: false,
-                priority: 0,
-                weight: 1,
-                billing_model_slug: None,
-                created_at: now,
-                updated_at: now,
-            })
-            .expect("seed disabled mapping");
-
-        auto_associate_source_models(
-            &storage,
-            ROUTING_SOURCE_KIND_OPENAI_ACCOUNT,
-            "acc-disabled",
-            true,
-        )
-        .expect("auto associate");
-
-        let mappings = storage
-            .list_model_source_mappings(Some("gpt-disabled"))
-            .expect("list mappings");
-        assert_eq!(mappings.len(), 1);
-        assert!(!mappings[0].enabled);
-        assert_eq!(mappings[0].id, "mapping-disabled");
-    }
-
-    #[test]
-    fn auto_association_preserves_existing_platform_mapping_override() {
-        let storage = Storage::open_in_memory().expect("open storage");
-        storage.init().expect("init storage");
-        seed_platform_catalog(&storage, &["gpt-platform"]);
-        storage
-            .upsert_discovered_model_source_models(
-                ROUTING_SOURCE_KIND_OPENAI_ACCOUNT,
-                "acc-override",
-                &["gpt-upstream".to_string(), "gpt-platform".to_string()],
-                "synced",
-            )
-            .expect("seed source models");
-        let now = now_ts();
-        storage
-            .upsert_model_source_mapping(&ModelSourceMapping {
-                id: "mapping-override".to_string(),
-                platform_model_slug: "gpt-platform".to_string(),
-                source_kind: ROUTING_SOURCE_KIND_OPENAI_ACCOUNT.to_string(),
-                source_id: "acc-override".to_string(),
-                upstream_model: "gpt-upstream".to_string(),
-                enabled: true,
-                priority: 0,
-                weight: 1,
-                billing_model_slug: None,
-                created_at: now,
-                updated_at: now,
-            })
-            .expect("seed mapping override");
-
-        auto_associate_source_models(
-            &storage,
-            ROUTING_SOURCE_KIND_OPENAI_ACCOUNT,
-            "acc-override",
-            true,
-        )
-        .expect("auto associate");
-
-        let mappings = storage
-            .list_model_source_mappings(Some("gpt-platform"))
-            .expect("list mappings");
-        assert_eq!(mappings.len(), 1);
-        assert_eq!(mappings[0].id, "mapping-override");
-        assert_eq!(mappings[0].upstream_model, "gpt-upstream");
-    }
-}
+#[path = "apikey_models_tests.rs"]
+mod tests;

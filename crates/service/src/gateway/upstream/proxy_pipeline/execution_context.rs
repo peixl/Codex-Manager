@@ -10,11 +10,18 @@ pub(in super::super) struct GatewayUpstreamExecutionContext<'a> {
     request_method: &'a str,
     response_adapter: super::super::super::ResponseAdapter,
     protocol_type: &'a str,
+    client_model_for_log: Option<&'a str>,
     model_for_log: Option<&'a str>,
+    model_source_for_log: Option<&'a str>,
+    client_reasoning_for_log: Option<&'a str>,
     reasoning_for_log: Option<&'a str>,
+    reasoning_source_for_log: Option<&'a str>,
     service_tier_for_log: Option<&'a str>,
     effective_service_tier_for_log: Option<&'a str>,
+    service_tier_source_for_log: Option<&'a str>,
     gateway_mode_for_log: Option<&'a str>,
+    route_strategy_for_log: Option<&'a str>,
+    route_source_for_log: Option<&'a str>,
     candidate_count: usize,
     account_max_inflight: usize,
 }
@@ -41,11 +48,18 @@ impl<'a> GatewayUpstreamExecutionContext<'a> {
         request_method: &'a str,
         response_adapter: super::super::super::ResponseAdapter,
         protocol_type: &'a str,
+        client_model_for_log: Option<&'a str>,
         model_for_log: Option<&'a str>,
+        model_source_for_log: Option<&'a str>,
+        client_reasoning_for_log: Option<&'a str>,
         reasoning_for_log: Option<&'a str>,
+        reasoning_source_for_log: Option<&'a str>,
         service_tier_for_log: Option<&'a str>,
         effective_service_tier_for_log: Option<&'a str>,
+        service_tier_source_for_log: Option<&'a str>,
         gateway_mode_for_log: Option<&'a str>,
+        route_strategy_for_log: Option<&'a str>,
+        route_source_for_log: Option<&'a str>,
         candidate_count: usize,
         account_max_inflight: usize,
     ) -> Self {
@@ -58,11 +72,18 @@ impl<'a> GatewayUpstreamExecutionContext<'a> {
             request_method,
             response_adapter,
             protocol_type,
+            client_model_for_log,
             model_for_log,
+            model_source_for_log,
+            client_reasoning_for_log,
             reasoning_for_log,
+            reasoning_source_for_log,
             service_tier_for_log,
             effective_service_tier_for_log,
+            service_tier_source_for_log,
             gateway_mode_for_log,
+            route_strategy_for_log,
+            route_source_for_log,
             candidate_count,
             account_max_inflight,
         }
@@ -296,16 +317,6 @@ impl<'a> GatewayUpstreamExecutionContext<'a> {
         let platform_model_for_log = self.model_for_log.or(model_for_log);
         let direct_upstream_model =
             resolve_direct_upstream_model_for_log(platform_model_for_log, model_for_log);
-        let mapped_upstream_model = final_account_id.and_then(|account_id| {
-            let platform_model = platform_model_for_log?;
-            self.storage
-                .find_enabled_model_source_mapping(platform_model, "openai_account", account_id)
-                .ok()
-                .flatten()
-                .map(|mapping| mapping.upstream_model)
-                .filter(|upstream_model| !upstream_model.trim().is_empty())
-        });
-        let upstream_model_for_log = direct_upstream_model.or(mapped_upstream_model.as_deref());
         super::super::super::request_log::write_request_log_with_attempts(
             self.storage,
             super::super::super::request_log::RequestLogTraceContext {
@@ -313,11 +324,18 @@ impl<'a> GatewayUpstreamExecutionContext<'a> {
                 original_path: Some(self.original_path),
                 adapted_path: Some(self.path),
                 gateway_mode: self.gateway_mode_for_log,
+                route_strategy: self.route_strategy_for_log,
+                route_source: self.route_source_for_log,
                 response_adapter: Some(self.response_adapter),
                 request_type: Some("http"),
+                client_model: self.client_model_for_log,
+                model_source: self.model_source_for_log,
+                client_reasoning_effort: self.client_reasoning_for_log,
+                reasoning_source: self.reasoning_source_for_log,
                 service_tier: self.service_tier_for_log,
                 effective_service_tier: self.effective_service_tier_for_log,
-                upstream_model: upstream_model_for_log,
+                service_tier_source: self.service_tier_source_for_log,
+                upstream_model: direct_upstream_model,
                 actual_source_kind: final_account_id.map(|_| "openai_account"),
                 actual_source_id: final_account_id,
                 ..Default::default()
@@ -365,22 +383,5 @@ fn resolve_direct_upstream_model_for_log<'a>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::resolve_direct_upstream_model_for_log;
-
-    #[test]
-    fn direct_upstream_model_is_logged_for_override() {
-        assert_eq!(
-            resolve_direct_upstream_model_for_log(Some("gpt-5"), Some("gpt-5.4-openai-compact"),),
-            Some("gpt-5.4-openai-compact")
-        );
-    }
-
-    #[test]
-    fn direct_upstream_model_is_ignored_when_same_as_platform_model() {
-        assert_eq!(
-            resolve_direct_upstream_model_for_log(Some("gpt-5"), Some("gpt-5")),
-            None
-        );
-    }
-}
+#[path = "execution_context_tests.rs"]
+mod tests;

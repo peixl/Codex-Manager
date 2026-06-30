@@ -49,7 +49,8 @@
 
 高风险文件：
 
-- `observability/http_bridge.rs`
+- `observability/http_bridge/delivery.rs`
+- `observability/http_bridge/stream_readers/`
 
 ### `protocol_adapter/`
 
@@ -144,20 +145,16 @@
 - 只要该账号仍在可用候选池内，就会覆盖普通 `ordered / balanced` 轮转逻辑
 - 手动优先是显式用户选择，不会因为一次 failover、一次 4xx/5xx，或一次临时过滤就被自动清掉
 
-### Free 账号使用模型
+### 请求模型跟随
 
-设置入口：
+模型处理原则：
 
-- 前端 `appSettings.freeAccountMaxModel`
-- 持久化键 `gateway.free_account_max_model`
-
-行为：
-
-- 默认值是 `auto`（跟随请求）
-- 所有 free / 7天单窗口账号命中候选时，都会在真正发上游前把请求模型改写成这里配置的模型
-- 这样可以避免自动切到 free 账号后，仍带着更高模型去上游触发“模型不支持”类失败
-- 请求日志会保留尝试链路；free 首试失败后再回退 team / pro 时，最终日志仍只落一条记录
-- 这个行为是 CodexManager 的可用性优先策略，不是 Codex 开源源码里的默认处理方式
+- 默认完全跟随客户端请求体里的 `model`
+- 客户端发 `gpt-5.5`，上游请求体继续使用 `gpt-5.5`
+- 客户端发 `codex-auto-review`，上游请求体继续使用 `codex-auto-review`
+- 只有显式模型转发规则、平台密钥强绑模型或聚合 API 自身 `modelOverride` 这类明确配置才会改写请求模型
+- 账号模型映射、聚合 API 模型映射、free / 7 天单窗口账号类型不会隐式改写请求模型
+- 历史设置 `gateway.free_account_max_model` / `appSettings.freeAccountMaxModel` 为兼容旧配置保留，不再参与上游请求模型改写
 
 ### 请求体压缩
 
@@ -243,24 +240,26 @@
 优先查看：
 
 - `protocol_adapter/request_router.rs`
-- `request/request_rewrite_*.rs`
+- `request/request_rewrite.rs`
+- `request/request_rewrite_chat_completions.rs`
+- `request/request_rewrite_shared.rs`
 
 ### 改 tools / `tool_calls`
 
 优先查看：
 
-- `official_responses_http.rs`
+- `request/official_responses_http.rs`
 - `http/responses_websocket.rs`
-- `observability/http_bridge/aggregate/*.rs`
+- `observability/http_bridge/stream_readers/`
 
 ### 改日志/错误头/trace
 
 优先查看：
 
-- `observability/http_bridge.rs`
-- `request_log.rs`
-- `trace_log.rs`
-- `error_response.rs`
+- `observability/http_bridge/delivery.rs`
+- `observability/request_log.rs`
+- `observability/trace_log.rs`
+- `upstream/response.rs`
 
 ### 改代理/重试/超时
 
@@ -268,9 +267,10 @@
 
 - `upstream/config.rs`
 - `upstream/proxy.rs`
-- `upstream/retry.rs`
-- `upstream/transport.rs`
-- `upstream/deadline.rs`
+- `upstream/support/retry.rs`
+- `upstream/support/deadline.rs`
+- `upstream/attempt_flow/transport.rs`
+- `upstream/proxy_pipeline/`
 
 ## 测试入口
 

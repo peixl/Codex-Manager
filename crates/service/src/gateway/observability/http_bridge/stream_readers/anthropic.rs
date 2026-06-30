@@ -110,6 +110,7 @@ impl AnthropicSseReader {
                 Ok(UpstreamSseFramePumpItem::Frame(frame)) => {
                     self.last_upstream_activity = Instant::now();
                     self.saw_upstream_frame = true;
+                    mark_first_response_ms_on_usage(&self.usage_collector, self.request_started_at);
                     let mapped = self.process_sse_frame(&frame);
                     if !mapped.is_empty() {
                         mark_first_response_ms_on_usage(
@@ -650,6 +651,10 @@ fn append_sse_event(buffer: &mut String, event_name: &str, payload: &Value) {
     buffer.push_str(&data);
     buffer.push_str("\n\n");
 }
+
+#[cfg(test)]
+#[path = "anthropic_tests.rs"]
+mod tests;
 
 /// 函数 `build_anthropic_usage`
 ///

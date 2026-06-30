@@ -55,6 +55,13 @@ export const EN_ACCOUNTS_MESSAGES: MessageCatalog = {
   "用量接口返回 403，账号权限不足或被限制":
     "Usage API returned 403. Account lacks permission or is restricted.",
   "用量接口返回 HTTP {status}": "Usage API returned HTTP {status}",
+  "用量刷新 DNS 解析失败，请检查网络或代理":
+    "Usage refresh DNS resolution failed. Check your network or proxy.",
+  "用量刷新超时，请检查网络或代理":
+    "Usage refresh timed out. Check your network or proxy.",
+  "用量刷新连接失败，请检查网络或代理":
+    "Usage refresh connection failed. Check your network or proxy.",
+  "用量刷新失败，请查看后台日志": "Usage refresh failed. Check backend logs.",
   "用量限制": "Usage limit",
   "留空使用计划模板": "Leave blank to use the plan template",
   "的名称、标签、备注、排序与额度池配置。":
@@ -64,6 +71,7 @@ export const EN_ACCOUNTS_MESSAGES: MessageCatalog = {
   "账号 AT/RT 已刷新": "Account AT/RT refreshed",
   "账号已停用": "Account deactivated",
   "账号或工作区被停用的账号": "Accounts or workspaces that were deactivated",
+  "状态字段为 unknown 的账号": "Accounts whose status field is unknown",
   "该账号只有用量快照，当前不能参与模型刷新或网关转发。请重新登录或刷新 AT/RT 后再使用。":
     "This account only has a usage snapshot and cannot participate in model refresh or gateway forwarding right now. Log in again or refresh AT/RT before using it.",
   "请选择至少一种账号状态": "Select at least one account status",

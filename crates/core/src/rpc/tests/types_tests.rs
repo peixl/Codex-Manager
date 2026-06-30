@@ -1,8 +1,8 @@
 use super::{
-    AccountListResult, AccountSummary, ApiKeyUsageStatSummary,
-    DashboardAdminUsageSummaryResult, DashboardDailyUsagePoint, DashboardSourceUsageSummary,
-    DashboardTokenUsageResult, DashboardUserUsageSummary, RequestLogFilterSummaryResult,
-    RequestLogListParams, RequestLogListResult, RequestLogSummary,
+    AccountListResult, AccountSummary, ApiKeyUsageStatSummary, DashboardAdminUsageSummaryResult,
+    DashboardDailyUsagePoint, DashboardSourceUsageSummary, DashboardTokenUsageResult,
+    DashboardUserUsageSummary, RequestLogFilterSummaryResult, RequestLogListParams,
+    RequestLogListResult, RequestLogSummary,
 };
 
 /// 函数 `account_summary_serialization_matches_compact_contract`
@@ -133,12 +133,20 @@ fn request_log_summary_serialization_includes_trace_route_fields() {
         original_path: Some("/v1/chat/completions".to_string()),
         adapted_path: Some("/v1/responses".to_string()),
         method: "POST".to_string(),
+        route_strategy: Some("balanced".to_string()),
+        route_source: Some("conversation_bound".to_string()),
+        client_model: Some("gpt-5-client".to_string()),
         model: Some("gpt-5.3-codex".to_string()),
+        model_source: Some("gateway_override".to_string()),
         upstream_model: Some("gpt-upstream".to_string()),
         actual_source_kind: Some("openai_account".to_string()),
         actual_source_id: Some("acc_1".to_string()),
+        client_reasoning_effort: Some("low".to_string()),
         reasoning_effort: Some("high".to_string()),
+        reasoning_source: Some("api_key_profile".to_string()),
+        service_tier: Some("fast".to_string()),
         effective_service_tier: Some("fast".to_string()),
+        service_tier_source: Some("client_request".to_string()),
         response_adapter: Some("OpenAIChatCompletionsJson".to_string()),
         canonical_source: Some("openai_compat".to_string()),
         size_reject_stage: Some("-".to_string()),
@@ -169,7 +177,11 @@ fn request_log_summary_serialization_includes_trace_route_fields() {
         "responseAdapter",
         "canonicalSource",
         "sizeRejectStage",
+        "serviceTier",
         "effectiveServiceTier",
+        "serviceTierSource",
+        "routeStrategy",
+        "routeSource",
         "requestPath",
         "upstreamModel",
         "actualSourceKind",
@@ -227,9 +239,17 @@ fn request_log_list_result_serialization_includes_pagination_fields() {
             original_path: Some("/v1/chat/completions".to_string()),
             adapted_path: Some("/v1/responses".to_string()),
             method: "POST".to_string(),
+            route_strategy: Some("balanced".to_string()),
+            route_source: Some("conversation_bound".to_string()),
+            client_model: Some("gpt-5-client".to_string()),
             model: Some("gpt-5.3-codex".to_string()),
+            model_source: Some("gateway_override".to_string()),
+            client_reasoning_effort: Some("low".to_string()),
             reasoning_effort: Some("high".to_string()),
+            reasoning_source: Some("api_key_profile".to_string()),
+            service_tier: Some("fast".to_string()),
             effective_service_tier: Some("fast".to_string()),
+            service_tier_source: Some("client_request".to_string()),
             response_adapter: Some("OpenAIChatCompletionsJson".to_string()),
             canonical_source: Some("openai_compat".to_string()),
             size_reject_stage: Some("-".to_string()),
@@ -313,6 +333,8 @@ fn request_log_filter_summary_serialization_uses_camel_case() {
 fn api_key_usage_stat_summary_serialization_uses_camel_case() {
     let result = ApiKeyUsageStatSummary {
         key_id: "gk_test".to_string(),
+        today_tokens: 12,
+        today_estimated_cost_usd: 0.34,
         total_tokens: 123,
         estimated_cost_usd: 4.56,
     };
@@ -321,7 +343,13 @@ fn api_key_usage_stat_summary_serialization_uses_camel_case() {
     let obj = value
         .as_object()
         .expect("api key usage stat summary object");
-    for key in ["keyId", "totalTokens", "estimatedCostUsd"] {
+    for key in [
+        "keyId",
+        "todayTokens",
+        "todayEstimatedCostUsd",
+        "totalTokens",
+        "estimatedCostUsd",
+    ] {
         assert!(obj.contains_key(key), "missing key: {key}");
     }
 }

@@ -40,6 +40,7 @@ import {
   RequestLog,
   RequestLogFilterSummary,
   RequestLogListResult,
+  RequestLogListWithSummaryResult,
   RequestLogTodaySummary,
   StartupSnapshot,
   UsageAggregateSummary,
@@ -352,6 +353,22 @@ export function normalizeUsageAggregateSummary(payload: unknown): UsageAggregate
   };
 }
 
+function normalizeStartupAccountSummary(payload: unknown) {
+  const source = asObject(payload);
+  return {
+    accountCount: asInteger(source.accountCount ?? source.account_count, 0, 0),
+    availableCount: asInteger(source.availableCount ?? source.available_count, 0, 0),
+    lowQuotaCount: asInteger(source.lowQuotaCount ?? source.low_quota_count, 0, 0),
+    primaryRemainPercent: toNullableNumber(
+      source.primaryRemainPercent ?? source.primary_remain_percent
+    ),
+    secondaryRemainPercent: toNullableNumber(
+      source.secondaryRemainPercent ?? source.secondary_remain_percent
+    ),
+    lastRefreshedAt: toNullableNumber(source.lastRefreshedAt ?? source.last_refreshed_at),
+  };
+}
+
 /**
  * 函数 `normalizeTodaySummary`
  *
@@ -539,9 +556,9 @@ function normalizeModelReasoningLevels(payload: unknown): ModelReasoningLevel[] 
       const effort = asString(current.effort);
       if (!effort) return null;
       return {
+        ...current,
         effort,
         description: asString(current.description),
-        ...current,
       };
     })
     .filter((item): item is ModelReasoningLevel => Boolean(item));
@@ -552,10 +569,28 @@ function normalizeModelTruncationPolicy(payload: unknown): ModelTruncationPolicy
   const mode = asString(source.mode);
   if (!mode) return null;
   return {
+    ...source,
     mode,
     limit: toNullableNumber(source.limit) ?? 0,
-    ...source,
   };
+}
+
+function normalizeModelServiceTiers(payload: unknown): ModelInfo["serviceTiers"] {
+  const seen = new Set<string>();
+  return asArray(payload)
+    .map((item) => {
+      const current = asObject(item);
+      const id = asString(current.id);
+      if (!id || seen.has(id)) return null;
+      seen.add(id);
+      return {
+        ...current,
+        id,
+        name: asString(current.name) || id,
+        description: asString(current.description),
+      };
+    })
+    .filter((item): item is ModelInfo["serviceTiers"][number] => Boolean(item));
 }
 
 function normalizeModelVisibility(value: unknown): string | null {
@@ -575,6 +610,7 @@ function normalizeModelInfo(payload: unknown): ModelInfo | null {
     source.input_modalities ?? source.inputModalities ?? ["text", "image"];
 
   return {
+    ...source,
     slug,
     displayName: asString(source.display_name ?? source.displayName) || slug,
     description: asString(source.description) || null,
@@ -590,8 +626,12 @@ function normalizeModelInfo(payload: unknown): ModelInfo | null {
     additionalSpeedTiers: asArray(
       source.additional_speed_tiers ?? source.additionalSpeedTiers,
     ).map((item) => asString(item)),
+    serviceTiers: normalizeModelServiceTiers(source.service_tiers ?? source.serviceTiers),
+    defaultServiceTier:
+      asString(source.default_service_tier ?? source.defaultServiceTier) || null,
     availabilityNux: toNullableObject(source.availability_nux ?? source.availabilityNux),
     upgrade: toNullableObject(source.upgrade),
+    upgradeInfo: toNullableObject(source.upgrade_info ?? source.upgradeInfo),
     baseInstructions:
       asString(source.base_instructions ?? source.baseInstructions) || null,
     modelMessages: toNullableObject(source.model_messages ?? source.modelMessages),
@@ -636,7 +676,6 @@ function normalizeModelInfo(payload: unknown): ModelInfo | null {
     availableInPlans: asArray(source.available_in_plans ?? source.availableInPlans).map((item) =>
       asString(item),
     ),
-    ...source,
   };
 }
 
@@ -1075,6 +1114,17 @@ export function normalizeApiKeyUsageStats(payload: unknown): ApiKeyUsageStat[] {
       if (!keyId) return null;
       return {
         keyId,
+        todayTokens: asInteger(
+          current.todayTokens ?? current.today_tokens,
+          0,
+          0
+        ),
+        todayEstimatedCostUsd: Math.max(
+          0,
+          toNullableNumber(
+            current.todayEstimatedCostUsd ?? current.today_estimated_cost_usd
+          ) ?? 0
+        ),
         totalTokens: asInteger(current.totalTokens ?? current.total_tokens, 0, 0),
         estimatedCostUsd: Math.max(
           0,
@@ -1465,17 +1515,28 @@ export function normalizeRequestLog(item: unknown): RequestLog | null {
     method,
     requestType: asString(source.requestType ?? source.request_type) || "http",
     gatewayMode: asString(source.gatewayMode ?? source.gateway_mode),
+    routeStrategy: asString(source.routeStrategy ?? source.route_strategy),
+    routeSource: asString(source.routeSource ?? source.route_source),
     path: requestPath,
+    clientModel: asString(source.clientModel ?? source.client_model),
     model: asString(source.model),
+    modelSource: asString(source.modelSource ?? source.model_source),
     upstreamModel: asString(source.upstreamModel ?? source.upstream_model),
     actualSourceKind: asString(
       source.actualSourceKind ?? source.actual_source_kind
     ),
     actualSourceId: asString(source.actualSourceId ?? source.actual_source_id),
+    clientReasoningEffort: asString(
+      source.clientReasoningEffort ?? source.client_reasoning_effort
+    ),
     reasoningEffort: asString(source.reasoningEffort ?? source.reasoning_effort),
+    reasoningSource: asString(source.reasoningSource ?? source.reasoning_source),
     serviceTier: asString(source.serviceTier ?? source.service_tier),
     effectiveServiceTier: asString(
       source.effectiveServiceTier ?? source.effective_service_tier
+    ),
+    serviceTierSource: asString(
+      source.serviceTierSource ?? source.service_tier_source
     ),
     responseAdapter: asString(source.responseAdapter ?? source.response_adapter),
     canonicalSource:
@@ -1551,6 +1612,16 @@ export function normalizeRequestLogListResult(payload: unknown): RequestLogListR
     total: asInteger(source.total, items.length, 0),
     page: asInteger(source.page, 1, 1),
     pageSize: asInteger(source.pageSize, items.length || 20, 1),
+  };
+}
+
+export function normalizeRequestLogListWithSummaryResult(
+  payload: unknown
+): RequestLogListWithSummaryResult {
+  const source = asObject(payload);
+  return {
+    ...normalizeRequestLogListResult(payload),
+    summary: normalizeRequestLogFilterSummary(source.summary),
   };
 }
 
@@ -1785,6 +1856,7 @@ export function normalizeAppSettings(payload: unknown): AppSettings {
     freeAccountMaxModelOptions: asArray(source.freeAccountMaxModelOptions).map((item) =>
       asString(item)
     ),
+    modelCatalogAutoRemoteFetch: asBoolean(source.modelCatalogAutoRemoteFetch, true),
     modelForwardRules: asString(source.modelForwardRules ?? source.model_forward_rules),
     compactModelForwardRules: asString(
       source.compactModelForwardRules ?? source.compact_model_forward_rules
@@ -1856,6 +1928,7 @@ export function normalizeStartupSnapshot(payload: unknown): StartupSnapshot {
 
   return {
     accounts,
+    accountSummary: normalizeStartupAccountSummary(source.accountSummary ?? source.account_summary),
     usageSnapshots,
     usageAggregateSummary: normalizeUsageAggregateSummary(source.usageAggregateSummary),
     apiKeys: normalizeApiKeyList(source.apiKeys),

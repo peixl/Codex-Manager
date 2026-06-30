@@ -1,9 +1,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tauri::webview::Color;
+use tauri::webview::{Color, PageLoadEvent};
 use tauri::window::{Effect, EffectState, EffectsBuilder};
 use tauri::Manager;
-use tauri::{PhysicalPosition, PhysicalRect, Rect, WebviewUrl, WebviewWindowBuilder};
+use tauri::{PhysicalPosition, PhysicalRect, Rect, Url, WebviewUrl, WebviewWindowBuilder};
 
 use super::state::{APP_EXIT_REQUESTED, KEEP_ALIVE_FOR_LIGHTWEIGHT_CLOSE};
 
@@ -13,6 +13,13 @@ const TRAY_PREVIEW_WIDTH: f64 = 360.0;
 const TRAY_PREVIEW_HEIGHT: f64 = 390.0;
 const TRAY_PREVIEW_MARGIN: f64 = 8.0;
 static SHOW_MAIN_WINDOW_PENDING: AtomicBool = AtomicBool::new(false);
+static MAIN_WINDOW_CREATED_ONCE: AtomicBool = AtomicBool::new(false);
+
+struct MainWindowHandle {
+    window: tauri::WebviewWindow,
+    created: bool,
+    created_after_initial: bool,
+}
 
 /// 函数 `show_main_window`
 ///
@@ -33,9 +40,19 @@ fn show_main_window(app: &tauri::AppHandle) -> bool {
     log::info!("show main window requested");
     hide_tray_preview_window(app);
     KEEP_ALIVE_FOR_LIGHTWEIGHT_CLOSE.store(false, Ordering::Relaxed);
-    let Some(window) = ensure_main_window(app) else {
+    let Some(main_window) = ensure_main_window(app) else {
         return false;
     };
+    if should_navigate_created_main_window_to_app(
+        main_window.created,
+        main_window.created_after_initial,
+    ) {
+        navigate_created_main_window_to_app(&main_window.window);
+    }
+    reveal_main_window(&main_window.window)
+}
+
+fn reveal_main_window(window: &tauri::WebviewWindow) -> bool {
     if let Err(err) = window.unminimize() {
         log::debug!("unminimize main window before show skipped: {}", err);
     }
@@ -89,6 +106,25 @@ pub(crate) fn request_show_main_window(app: &tauri::AppHandle) -> Result<(), Str
     Ok(())
 }
 
+pub(crate) fn navigate_main_window_to_startup_app(app: &tauri::AppHandle) -> Result<(), String> {
+    let app_handle = app.clone();
+    let app_for_callback = app_handle.clone();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    if let Err(err) = app_handle.run_on_main_thread(move || {
+        let Some(window) = app_for_callback.get_webview_window(MAIN_WINDOW_LABEL) else {
+            let _ = sender.send(Err("main window is missing".to_string()));
+            return;
+        };
+        let result = navigate_window_to_app_url(&window).map_err(|err| err.to_string());
+        let _ = sender.send(result);
+    }) {
+        return Err(format!("schedule startup app navigation failed: {err}"));
+    }
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .map_err(|err| format!("startup app navigation callback timed out: {err}"))?
+}
+
 pub(crate) fn hide_tray_preview_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window(TRAY_PREVIEW_WINDOW_LABEL) {
         if let Err(err) = window.hide() {
@@ -131,9 +167,14 @@ pub(crate) fn toggle_tray_preview_window(
 ///
 /// # 返回
 /// 返回函数执行结果
-fn ensure_main_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
+fn ensure_main_window(app: &tauri::AppHandle) -> Option<MainWindowHandle> {
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-        return Some(window);
+        MAIN_WINDOW_CREATED_ONCE.store(true, Ordering::Release);
+        return Some(MainWindowHandle {
+            window,
+            created: false,
+            created_after_initial: false,
+        });
     }
 
     let mut config = app
@@ -145,17 +186,83 @@ fn ensure_main_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
         .cloned()
         .or_else(|| app.config().app.windows.first().cloned())?;
     config.label = MAIN_WINDOW_LABEL.to_string();
+    #[cfg(debug_assertions)]
+    {
+        config.url = startup_loading_url();
+    }
 
-    match WebviewWindowBuilder::from_config(app, &config).and_then(|builder| builder.build()) {
-        Ok(window) => Some(window),
+    let builder = match WebviewWindowBuilder::from_config(app, &config) {
+        Ok(builder) => builder,
+        Err(err) => {
+            log::warn!("create main window builder failed: {}", err);
+            return None;
+        }
+    };
+
+    match builder
+        .on_page_load(|window, payload| {
+            if payload.event() != PageLoadEvent::Finished {
+                return;
+            }
+            if window.label() != MAIN_WINDOW_LABEL {
+                return;
+            }
+            log::info!("main window page loaded");
+        })
+        .build()
+    {
+        Ok(window) => {
+            let created_after_initial = MAIN_WINDOW_CREATED_ONCE.swap(true, Ordering::AcqRel);
+            Some(MainWindowHandle {
+                window,
+                created: true,
+                created_after_initial,
+            })
+        }
         Err(err) => {
             if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-                return Some(window);
+                MAIN_WINDOW_CREATED_ONCE.store(true, Ordering::Release);
+                return Some(MainWindowHandle {
+                    window,
+                    created: false,
+                    created_after_initial: false,
+                });
             }
             log::warn!("create main window failed: {}", err);
             None
         }
     }
+}
+
+fn should_navigate_created_main_window_to_app(created: bool, created_after_initial: bool) -> bool {
+    cfg!(debug_assertions) && created && created_after_initial
+}
+
+fn navigate_created_main_window_to_app(window: &tauri::WebviewWindow) {
+    if let Err(err) = navigate_window_to_app_url(window) {
+        log::warn!(
+            "navigate recreated main window from startup page to app failed: {}",
+            err
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+fn startup_loading_url() -> WebviewUrl {
+    WebviewUrl::App("startup.html".into())
+}
+
+#[cfg(debug_assertions)]
+fn navigate_window_to_app_url(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    let url = Url::parse("http://127.0.0.1:3005/")
+        .expect("hard-coded dev server startup url must be valid");
+    log::info!("navigating main window to dev app root");
+    window.navigate(url)
+}
+
+#[cfg(not(debug_assertions))]
+fn navigate_window_to_app_url(_window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    Ok(())
 }
 
 fn ensure_tray_preview_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
@@ -261,7 +368,7 @@ fn resolve_tray_preview_position(
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_tray_preview_position;
+    use super::{resolve_tray_preview_position, should_navigate_created_main_window_to_app};
     use tauri::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalRect, PhysicalSize, Rect};
 
     #[test]
@@ -296,5 +403,15 @@ mod tests {
 
         assert!(position.y < 870);
         assert!(position.y >= 8);
+    }
+
+    #[test]
+    fn created_main_window_navigation_is_only_for_recreated_windows() {
+        assert!(!should_navigate_created_main_window_to_app(false, true));
+        assert!(!should_navigate_created_main_window_to_app(true, false));
+        #[cfg(debug_assertions)]
+        assert!(should_navigate_created_main_window_to_app(true, true));
+        #[cfg(not(debug_assertions))]
+        assert!(!should_navigate_created_main_window_to_app(true, true));
     }
 }

@@ -7,6 +7,7 @@ use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::fmt;
 use std::net::IpAddr;
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -41,10 +42,15 @@ struct WsRequestContext {
 #[derive(Clone)]
 struct PreparedClientFrame {
     text: String,
+    client_model: Option<String>,
     model: Option<String>,
+    model_source: Option<String>,
+    client_reasoning_effort: Option<String>,
     reasoning_effort: Option<String>,
+    reasoning_source: Option<String>,
     service_tier: Option<String>,
     effective_service_tier: Option<String>,
+    service_tier_source: Option<String>,
     raw_service_tier: Option<String>,
     has_service_tier_field: bool,
 }
@@ -59,6 +65,46 @@ struct ConnectedUpstreamWebsocket {
     stream: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
     account_id: String,
     upstream_url: String,
+    route_strategy: &'static str,
+    route_source: &'static str,
+}
+
+#[derive(Debug)]
+pub(crate) struct WsConnectError {
+    message: String,
+    status_code: Option<u16>,
+}
+
+impl WsConnectError {
+    fn from_message(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            status_code: None,
+        }
+    }
+
+    fn from_tungstenite(err: tokio_tungstenite::tungstenite::Error) -> Self {
+        let status_code = match &err {
+            tokio_tungstenite::tungstenite::Error::Http(response) => {
+                Some(response.status().as_u16())
+            }
+            _ => None,
+        };
+        Self {
+            message: err.to_string(),
+            status_code,
+        }
+    }
+
+    fn is_unauthorized(&self) -> bool {
+        self.status_code == Some(401)
+    }
+}
+
+impl fmt::Display for WsConnectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
 }
 
 struct WebsocketTarget {
@@ -69,10 +115,17 @@ struct WebsocketTarget {
 
 struct PendingWsRequestLog {
     trace_id: String,
+    route_strategy: Option<String>,
+    route_source: Option<String>,
+    client_model: Option<String>,
     model: Option<String>,
+    model_source: Option<String>,
+    client_reasoning_effort: Option<String>,
     reasoning_effort: Option<String>,
+    reasoning_source: Option<String>,
     service_tier: Option<String>,
     effective_service_tier: Option<String>,
+    service_tier_source: Option<String>,
     started_at: Instant,
     first_response_ms: Option<i64>,
 }
@@ -207,7 +260,12 @@ async fn run_responses_websocket_session(mut socket: WebSocket, context: WsReque
             }
         };
     let first_pending = PendingWsRequestState {
-        log: begin_ws_request_log(&context, &prepared_first),
+        log: begin_ws_request_log(
+            &context,
+            &prepared_first,
+            upstream.route_strategy,
+            upstream.route_source,
+        ),
         prepared: prepared_first.clone(),
         forwarded_upstream_event: false,
     };
@@ -270,7 +328,12 @@ async fn run_responses_websocket_session(mut socket: WebSocket, context: WsReque
                                     );
                                 }
                                 let current_pending = PendingWsRequestState {
-                                    log: begin_ws_request_log(&context, &prepared),
+                                    log: begin_ws_request_log(
+                                        &context,
+                                        &prepared,
+                                        upstream.route_strategy,
+                                        upstream.route_source,
+                                    ),
                                     prepared,
                                     forwarded_upstream_event: false,
                                 };
@@ -583,6 +646,15 @@ fn rewrite_client_frame(
     let service_tier_diagnostic =
         crate::gateway::inspect_service_tier_value(object.get("service_tier"));
     let explicit_service_tier_for_log = service_tier_diagnostic.normalized_value.clone();
+    let client_model_for_log = object
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let client_reasoning_for_log = object
+        .get("reasoning")
+        .and_then(|value| value.get("effort"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let previous_response_id = object.remove("previous_response_id");
     let generate = object.remove("generate");
     let client_metadata = object.remove("client_metadata");
@@ -637,12 +709,27 @@ fn rewrite_client_frame(
         .as_deref()
         .and_then(crate::apikey::service_tier::normalize_service_tier_for_log)
         .map(str::to_string);
+    let service_tier_source = resolve_ws_service_tier_source_for_log(
+        explicit_service_tier_for_log.as_deref(),
+        effective_service_tier.as_deref(),
+        context.api_key.service_tier.as_deref(),
+    );
+    let model_source = resolve_ws_override_source_for_log(
+        client_model_for_log.as_deref(),
+        Some(request.model.as_str()),
+        context.api_key.model_slug.as_deref(),
+    );
     let reasoning_effort = request
         .reasoning
         .as_ref()
         .and_then(|value| value.get("effort"))
         .and_then(Value::as_str)
         .map(str::to_string);
+    let reasoning_source = resolve_ws_override_source_for_log(
+        client_reasoning_for_log.as_deref(),
+        reasoning_effort.as_deref(),
+        context.api_key.reasoning_effort.as_deref(),
+    );
     let text = serde_json::to_string(&ResponsesWsRequest::ResponseCreate(request.clone()))
         .map_err(|err| {
             WsSessionError::bad_request_bilingual(
@@ -653,13 +740,68 @@ fn rewrite_client_frame(
 
     Ok(PreparedClientFrame {
         text,
+        client_model: client_model_for_log,
         model: Some(request.model),
+        model_source,
+        client_reasoning_effort: client_reasoning_for_log,
         reasoning_effort,
+        reasoning_source,
         service_tier: explicit_service_tier_for_log,
         effective_service_tier,
+        service_tier_source,
         raw_service_tier: service_tier_diagnostic.raw_value,
         has_service_tier_field: service_tier_diagnostic.has_field,
     })
+}
+
+fn resolve_ws_service_tier_source_for_log(
+    client_service_tier: Option<&str>,
+    effective_service_tier: Option<&str>,
+    api_key_service_tier: Option<&str>,
+) -> Option<String> {
+    match (client_service_tier, effective_service_tier) {
+        (Some(client), Some(effective)) if client.eq_ignore_ascii_case(effective) => {
+            Some("client_request".to_string())
+        }
+        (Some(_), Some(_)) => Some("gateway_override".to_string()),
+        (None, Some(_)) => {
+            if api_key_service_tier
+                .map(str::trim)
+                .is_some_and(|value| !value.is_empty())
+            {
+                Some("api_key_profile".to_string())
+            } else {
+                Some("gateway_config".to_string())
+            }
+        }
+        (Some(_), None) => Some("client_request".to_string()),
+        (None, None) => Some("unset".to_string()),
+    }
+}
+
+fn resolve_ws_override_source_for_log(
+    client_value: Option<&str>,
+    effective_value: Option<&str>,
+    api_key_profile_value: Option<&str>,
+) -> Option<String> {
+    match (client_value, effective_value) {
+        (Some(client), Some(effective)) if client.eq_ignore_ascii_case(effective) => {
+            Some("client_request".to_string())
+        }
+        (Some(_), Some(_)) => Some("gateway_override".to_string()),
+        (None, Some(_)) => {
+            if api_key_profile_value
+                .map(str::trim)
+                .is_some_and(|value| !value.is_empty())
+            {
+                Some("api_key_profile".to_string())
+            } else {
+                Some("gateway_config".to_string())
+            }
+        }
+        (Some(_), None) => Some("client_request".to_string()),
+        (None, None) => Some("unset".to_string()),
+    }
 }
 
 fn merge_metadata_value(mapped: &mut HashMap<String, String>, client_metadata: Option<Value>) {
@@ -723,9 +865,12 @@ async fn connect_upstream_websocket(
     let storage = open_storage().ok_or_else(|| {
         WsSessionError::service_unavailable_bilingual("存储不可用", "storage unavailable")
     })?;
-    let candidates =
-        crate::gateway::gateway_collect_routed_candidates(&storage, &context.api_key.id, model)?;
-    if candidates.is_empty() {
+    let routed = crate::gateway::gateway_collect_routed_candidates_with_log_source(
+        &storage,
+        &context.api_key.id,
+        model,
+    )?;
+    if routed.candidates.is_empty() {
         return Err(WsSessionError::service_unavailable_bilingual(
             "没有可用的上游账号",
             "no available upstream accounts",
@@ -735,9 +880,12 @@ async fn connect_upstream_websocket(
     let ws_url = build_upstream_websocket_url(&context.effective_upstream_base)?;
     let mut last_error = None;
     ensure_rustls_crypto_provider();
-    for (account, token) in candidates {
+    for (account, mut token) in routed.candidates {
         let bearer = match resolve_bearer_token_for_websocket(account.clone(), token).await {
-            Ok(token) => token,
+            Ok((bearer, resolved_token)) => {
+                token = resolved_token;
+                bearer
+            }
             Err(err) => {
                 last_error = Some(format!(
                     "resolve bearer token for account {} failed: {err}",
@@ -749,17 +897,77 @@ async fn connect_upstream_websocket(
         let request =
             build_upstream_websocket_request(ws_url.as_str(), &account, bearer.as_str(), context)?;
         let proxy_url = crate::gateway::current_upstream_proxy_url_for_account(account.id.as_str());
-        match connect_upstream_websocket_request(request, ws_url.as_str(), proxy_url.as_deref())
-            .await
+        match connect_upstream_websocket_request_detailed(
+            request,
+            ws_url.as_str(),
+            proxy_url.as_deref(),
+        )
+        .await
         {
             Ok((stream, _)) => {
                 return Ok(ConnectedUpstreamWebsocket {
                     stream,
                     account_id: account.id,
                     upstream_url: ws_url.clone(),
+                    route_strategy: routed.route_strategy,
+                    route_source: routed.route_source,
                 });
             }
             Err(err) => {
+                if err.is_unauthorized() {
+                    match try_refresh_websocket_bearer(&storage, context, &account, &mut token) {
+                        Ok(Some(refreshed_bearer)) => {
+                            log::warn!(
+                                "event=responses_ws_unauthorized_refresh_retry account_id={}",
+                                account.id
+                            );
+                            let retry_request = build_upstream_websocket_request(
+                                ws_url.as_str(),
+                                &account,
+                                refreshed_bearer.as_str(),
+                                context,
+                            )?;
+                            match connect_upstream_websocket_request_detailed(
+                                retry_request,
+                                ws_url.as_str(),
+                                proxy_url.as_deref(),
+                            )
+                            .await
+                            {
+                                Ok((stream, _)) => {
+                                    return Ok(ConnectedUpstreamWebsocket {
+                                        stream,
+                                        account_id: account.id,
+                                        upstream_url: ws_url.clone(),
+                                        route_strategy: routed.route_strategy,
+                                        route_source: routed.route_source,
+                                    });
+                                }
+                                Err(retry_err) => {
+                                    last_error = Some(format!(
+                                        "connect upstream websocket for account {} failed after token refresh: {retry_err}",
+                                        account.id
+                                    ));
+                                    continue;
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(refresh_err) => {
+                            let _ =
+                                crate::account_status::mark_account_unavailable_for_refresh_token_error(
+                                    &storage,
+                                    &account.id,
+                                    &refresh_err,
+                                );
+                            log::warn!(
+                                "event=responses_ws_unauthorized_refresh_failed account_id={} err={}",
+                                account.id,
+                                refresh_err
+                            );
+                        }
+                    }
+                }
                 last_error = Some(format!(
                     "connect upstream websocket for account {} failed: {err}",
                     account.id
@@ -777,12 +985,14 @@ async fn connect_upstream_websocket(
 async fn resolve_bearer_token_for_websocket(
     account: codexmanager_core::storage::Account,
     token: codexmanager_core::storage::Token,
-) -> Result<String, String> {
+) -> Result<(String, codexmanager_core::storage::Token), String> {
     let join_result = tokio::task::spawn_blocking(move || {
         let storage = open_storage()
             .ok_or_else(|| crate::gateway::bilingual_error("存储不可用", "storage unavailable"))?;
         let mut token = token;
-        crate::gateway::gateway_resolve_openai_bearer_token(&storage, &account, &mut token)
+        let bearer =
+            crate::gateway::gateway_resolve_openai_bearer_token(&storage, &account, &mut token)?;
+        Ok((bearer, token))
     })
     .await;
 
@@ -793,6 +1003,46 @@ async fn resolve_bearer_token_for_websocket(
             format!("bearer token task join failed: {err}"),
         )),
     }
+}
+
+fn try_refresh_websocket_bearer(
+    storage: &codexmanager_core::storage::Storage,
+    context: &WsRequestContext,
+    account: &codexmanager_core::storage::Account,
+    token: &mut codexmanager_core::storage::Token,
+) -> Result<Option<String>, String> {
+    if crate::gateway::gateway_is_openai_api_base(context.effective_upstream_base.as_str()) {
+        return Ok(None);
+    }
+    if token.refresh_token.trim().is_empty() {
+        return Ok(None);
+    }
+
+    let previous_api_key_access_token = token.api_key_access_token.clone();
+    let issuer = if account.issuer.trim().is_empty() {
+        crate::gateway::gateway_token_exchange_default_issuer()
+    } else {
+        account.issuer.clone()
+    };
+    let client_id = crate::gateway::gateway_token_exchange_client_id();
+    crate::usage_token_refresh::refresh_and_persist_access_token(
+        storage,
+        token,
+        issuer.as_str(),
+        client_id.as_str(),
+        crate::usage_token_refresh::token_refresh_ahead_secs(),
+    )?;
+
+    if token.api_key_access_token == previous_api_key_access_token {
+        token.api_key_access_token = None;
+        storage.insert_token(token).map_err(|err| err.to_string())?;
+    }
+
+    let bearer = crate::gateway::gateway_resolve_openai_bearer_token(storage, account, token)?;
+    if bearer.trim().is_empty() {
+        return Err("refreshed websocket bearer token is empty".to_string());
+    }
+    Ok(Some(bearer))
 }
 
 fn build_upstream_websocket_url(upstream_base: &str) -> Result<String, WsSessionError> {
@@ -833,17 +1083,35 @@ pub(crate) async fn connect_upstream_websocket_request(
     ),
     String,
 > {
+    connect_upstream_websocket_request_detailed(request, ws_url, proxy_url)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+pub(crate) async fn connect_upstream_websocket_request_detailed(
+    request: WsClientRequest,
+    ws_url: &str,
+    proxy_url: Option<&str>,
+) -> Result<
+    (
+        tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+        WsClientResponse,
+    ),
+    WsConnectError,
+> {
     ensure_rustls_crypto_provider();
     let Some(proxy_url) = proxy_url.map(str::trim).filter(|value| !value.is_empty()) else {
         return connect_async_tls_with_config(request, None, false, None)
             .await
-            .map_err(|err| err.to_string());
+            .map_err(WsConnectError::from_tungstenite);
     };
 
-    let stream = connect_websocket_proxy_tcp(ws_url, proxy_url).await?;
+    let stream = connect_websocket_proxy_tcp(ws_url, proxy_url)
+        .await
+        .map_err(WsConnectError::from_message)?;
     client_async_tls_with_config(request, stream, None, None)
         .await
-        .map_err(|err| err.to_string())
+        .map_err(WsConnectError::from_tungstenite)
 }
 
 async fn connect_websocket_proxy_tcp(ws_url: &str, proxy_url: &str) -> Result<TcpStream, String> {
@@ -1214,6 +1482,8 @@ fn build_upstream_websocket_request(
 fn begin_ws_request_log(
     context: &WsRequestContext,
     prepared: &PreparedClientFrame,
+    route_strategy: &'static str,
+    route_source: &'static str,
 ) -> PendingWsRequestLog {
     let trace_id = crate::gateway::next_trace_id();
     let effective_protocol_type = crate::apikey_profile::resolve_gateway_protocol_type(
@@ -1242,10 +1512,17 @@ fn begin_ws_request_log(
     );
     PendingWsRequestLog {
         trace_id,
+        route_strategy: Some(route_strategy.to_string()),
+        route_source: Some(route_source.to_string()),
+        client_model: prepared.client_model.clone(),
         model: prepared.model.clone(),
+        model_source: prepared.model_source.clone(),
+        client_reasoning_effort: prepared.client_reasoning_effort.clone(),
         reasoning_effort: prepared.reasoning_effort.clone(),
+        reasoning_source: prepared.reasoning_source.clone(),
         service_tier: prepared.service_tier.clone(),
         effective_service_tier: prepared.effective_service_tier.clone(),
+        service_tier_source: prepared.service_tier_source.clone(),
         started_at: Instant::now(),
         first_response_ms: None,
     }
@@ -1287,8 +1564,15 @@ fn finalize_ws_request_log(
             original_path: Some(RESPONSES_ENDPOINT),
             adapted_path: Some(RESPONSES_ENDPOINT),
             request_type: Some("ws"),
+            route_strategy: pending.route_strategy.as_deref(),
+            route_source: pending.route_source.as_deref(),
+            client_model: pending.client_model.as_deref(),
+            model_source: pending.model_source.as_deref(),
+            client_reasoning_effort: pending.client_reasoning_effort.as_deref(),
+            reasoning_source: pending.reasoning_source.as_deref(),
             service_tier: pending.service_tier.as_deref(),
             effective_service_tier: pending.effective_service_tier.as_deref(),
+            service_tier_source: pending.service_tier_source.as_deref(),
             ..Default::default()
         },
         Some(context.api_key.id.as_str()),
@@ -1352,6 +1636,8 @@ async fn try_retry_ws_request_after_terminal(
         }
         if upstream.account_id != previous_account_id {
             retry_text = strip_previous_response_id_from_ws_text(pending.prepared.text.as_str());
+            pending.log.route_strategy = Some(upstream.route_strategy.to_string());
+            pending.log.route_source = Some(upstream.route_source.to_string());
         }
     }
     let retry_text = retry_text.unwrap_or_else(|| pending.prepared.text.clone());
@@ -1402,12 +1688,12 @@ async fn try_rotate_ws_upstream_after_terminal(
         Some(storage) => storage,
         None => return false,
     };
-    let candidates = match crate::gateway::gateway_collect_routed_candidates(
+    let routed = match crate::gateway::gateway_collect_routed_candidates_with_log_source(
         &storage,
         &context.api_key.id,
         model,
     ) {
-        Ok(candidates) => candidates,
+        Ok(routed) => routed,
         Err(err) => {
             log::warn!(
                 "event=responses_ws_failover_candidates_failed account_id={} status={} err={}",
@@ -1418,7 +1704,8 @@ async fn try_rotate_ws_upstream_after_terminal(
             return false;
         }
     };
-    let Some((account, token)) = candidates
+    let Some((account, token)) = routed
+        .candidates
         .into_iter()
         .find(|(account, _)| account.id != current_account_id)
     else {
@@ -1426,7 +1713,7 @@ async fn try_rotate_ws_upstream_after_terminal(
     };
 
     let bearer = match resolve_bearer_token_for_websocket(account.clone(), token).await {
-        Ok(token) => token,
+        Ok((bearer, _token)) => bearer,
         Err(err) => {
             log::warn!(
                 "event=responses_ws_failover_bearer_failed account_id={} next_account_id={} status={} err={}",
@@ -1470,6 +1757,8 @@ async fn try_rotate_ws_upstream_after_terminal(
             stream,
             account_id: account.id,
             upstream_url: upstream.upstream_url.clone(),
+            route_strategy: routed.route_strategy,
+            route_source: routed.route_source,
         },
         Err(err) => {
             log::warn!(
@@ -1509,6 +1798,12 @@ fn inspect_ws_terminal_event(text: &str) -> Option<WsTerminalEvent> {
                 error,
             })
         }
+        "response.incomplete" => Some(WsTerminalEvent {
+            status_code: 502,
+            usage: parse_ws_usage(&value),
+            error: extract_ws_error_message(&value)
+                .or_else(|| Some("连接中断（可能是网络波动或客户端主动取消）".to_string())),
+        }),
         _ => None,
     }
 }
@@ -1579,6 +1874,12 @@ fn parse_ws_usage(value: &Value) -> crate::gateway::RequestLogUsage {
             .and_then(Value::as_i64)
             .or_else(|| {
                 usage
+                    .and_then(|map| map.get("prompt_tokens_details"))
+                    .and_then(|details| details.get("cached_tokens"))
+                    .and_then(Value::as_i64)
+            })
+            .or_else(|| {
+                usage
                     .and_then(|map| map.get("cached_input_tokens"))
                     .and_then(Value::as_i64)
             }),
@@ -1599,6 +1900,12 @@ fn parse_ws_usage(value: &Value) -> crate::gateway::RequestLogUsage {
             .and_then(Value::as_i64)
             .or_else(|| {
                 usage
+                    .and_then(|map| map.get("completion_tokens_details"))
+                    .and_then(|details| details.get("reasoning_tokens"))
+                    .and_then(Value::as_i64)
+            })
+            .or_else(|| {
+                usage
                     .and_then(|map| map.get("reasoning_output_tokens"))
                     .and_then(Value::as_i64)
             }),
@@ -1617,6 +1924,17 @@ fn extract_ws_error_message(value: &Value) -> Option<String> {
         .or_else(|| {
             value
                 .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|message| !message.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            value
+                .get("response")
+                .and_then(|response| response.get("status_details"))
+                .and_then(|details| details.get("error"))
+                .and_then(|error| error.get("message"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|message| !message.is_empty())
@@ -1685,405 +2003,5 @@ impl From<String> for WsSessionError {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        build_socks5_connect_request, build_upstream_websocket_request, infer_ws_terminal_status,
-        inspect_ws_terminal_event, is_previous_response_not_found_terminal, merge_client_metadata,
-        parse_websocket_target, proxy_basic_auth_header, rewrite_client_frame,
-        strip_previous_response_id_from_ws_text, WsRequestContext,
-    };
-    use axum::http::{HeaderMap, HeaderValue};
-    use codexmanager_core::storage::{Account, ApiKey};
-    use serde_json::json;
-
-    fn sample_api_key() -> ApiKey {
-        ApiKey {
-            id: "gk_test".to_string(),
-            name: Some("test".to_string()),
-            model_slug: None,
-            reasoning_effort: None,
-            service_tier: None,
-            client_type: "codex".to_string(),
-            protocol_type: crate::apikey_profile::PROTOCOL_OPENAI_COMPAT.to_string(),
-            auth_scheme: "authorization_bearer".to_string(),
-            upstream_base_url: Some("https://chatgpt.com/backend-api/codex".to_string()),
-            static_headers_json: None,
-            key_hash: "hash".to_string(),
-            status: "active".to_string(),
-            created_at: 0,
-            last_used_at: None,
-            rotation_strategy: crate::apikey_profile::ROTATION_ACCOUNT.to_string(),
-            aggregate_api_id: None,
-            aggregate_api_url: None,
-            account_plan_filter: None,
-        }
-    }
-
-    fn sample_account() -> Account {
-        Account {
-            id: "acc-test".to_string(),
-            label: "test".to_string(),
-            issuer: "".to_string(),
-            chatgpt_account_id: Some("workspace-test".to_string()),
-            workspace_id: None,
-            group_name: None,
-            sort: 0,
-            status: "active".to_string(),
-            created_at: 0,
-            updated_at: 0,
-        }
-    }
-
-    fn sample_incoming_headers(
-        conversation_id: Option<&str>,
-        turn_state: Option<&str>,
-    ) -> crate::gateway::IncomingHeaderSnapshot {
-        let mut headers = HeaderMap::new();
-        if let Some(conversation_id) = conversation_id {
-            headers.insert(
-                "conversation_id",
-                HeaderValue::from_str(conversation_id).expect("conversation header"),
-            );
-        }
-        if let Some(turn_state) = turn_state {
-            headers.insert(
-                "x-codex-turn-state",
-                HeaderValue::from_str(turn_state).expect("turn-state header"),
-            );
-        }
-        crate::gateway::IncomingHeaderSnapshot::from_http_headers(&headers)
-    }
-
-    fn sample_incoming_headers_with_metadata() -> crate::gateway::IncomingHeaderSnapshot {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "x-codex-turn-metadata",
-            HeaderValue::from_static("turn-meta-1"),
-        );
-        headers.insert("x-codex-window-id", HeaderValue::from_static("window-1:0"));
-        headers.insert("x-openai-subagent", HeaderValue::from_static("review"));
-        headers.insert(
-            "x-codex-parent-thread-id",
-            HeaderValue::from_static("parent-thread-1"),
-        );
-        crate::gateway::IncomingHeaderSnapshot::from_http_headers(&headers)
-    }
-
-    #[test]
-    fn websocket_target_authority_brackets_ipv6_host() {
-        let target = parse_websocket_target("wss://[::1]/backend-api/codex/v1/responses")
-            .expect("parse websocket target");
-
-        assert_eq!(target.host, "::1");
-        assert_eq!(target.port, 443);
-        assert_eq!(target.authority, "[::1]:443");
-    }
-
-    #[test]
-    fn socks5_connect_request_uses_domain_target() {
-        let target = parse_websocket_target("wss://chatgpt.com/backend-api/codex/v1/responses")
-            .expect("parse websocket target");
-        let request = build_socks5_connect_request(&target).expect("build socks request");
-
-        assert_eq!(
-            request,
-            vec![
-                0x05, 0x01, 0x00, 0x03, 11, b'c', b'h', b'a', b't', b'g', b'p', b't', b'.', b'c',
-                b'o', b'm', 0x01, 0xbb
-            ]
-        );
-    }
-
-    #[test]
-    fn proxy_basic_auth_header_encodes_credentials() {
-        let proxy = url::Url::parse("http://user:pass@127.0.0.1:7890").expect("parse proxy");
-
-        assert_eq!(
-            proxy_basic_auth_header(&proxy).expect("build proxy auth"),
-            Some("Basic dXNlcjpwYXNz".to_string())
-        );
-    }
-
-    #[test]
-    fn inspect_ws_terminal_event_infers_usage_limit_status_without_explicit_status() {
-        let event = inspect_ws_terminal_event(
-            r#"{"type":"error","error":{"message":"You've hit your usage limit."}}"#,
-        )
-        .expect("terminal event");
-
-        assert_eq!(event.status_code, 429);
-    }
-
-    #[test]
-    fn infer_ws_terminal_status_maps_deactivation_message_to_403() {
-        let payload = json!({
-            "type": "response.failed",
-            "error": {
-                "message": "workspace_deactivated"
-            }
-        });
-
-        assert_eq!(
-            infer_ws_terminal_status(&payload, payload["error"]["message"].as_str()),
-            403
-        );
-    }
-
-    #[test]
-    fn websocket_frame_preserves_prompt_cache_key_when_native_conversation_anchor_exists() {
-        let _guard = crate::test_env_guard();
-        let context = WsRequestContext {
-            api_key: sample_api_key(),
-            incoming_headers: sample_incoming_headers(Some("conversation-1"), None),
-            prompt_cache_key: Some("sticky-thread".to_string()),
-            effective_upstream_base: "https://chatgpt.com/backend-api/codex".to_string(),
-            prefer_raw_errors: false,
-        };
-        let prepared = rewrite_client_frame(
-            r#"{"type":"response.create","model":"gpt-5.4","input":"hello","prompt_cache_key":"client-thread"}"#,
-            &context,
-        )
-        .unwrap_or_else(|_| panic!("rewrite websocket frame failed"));
-        let value: serde_json::Value =
-            serde_json::from_str(&prepared.text).expect("parse prepared websocket frame");
-
-        assert_eq!(
-            value
-                .get("prompt_cache_key")
-                .and_then(serde_json::Value::as_str),
-            Some("client-thread")
-        );
-    }
-
-    #[test]
-    fn upstream_websocket_request_forwards_oai_attestation_header() {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-oai-attestation", HeaderValue::from_static("attest-ws"));
-        let context = WsRequestContext {
-            api_key: sample_api_key(),
-            incoming_headers: crate::gateway::IncomingHeaderSnapshot::from_http_headers(&headers),
-            prompt_cache_key: None,
-            effective_upstream_base: "https://chatgpt.com/backend-api/codex".to_string(),
-            prefer_raw_errors: false,
-        };
-        let account = sample_account();
-
-        let request = build_upstream_websocket_request(
-            "wss://chatgpt.com/backend-api/codex/v1/responses",
-            &account,
-            "bearer-ws",
-            &context,
-        )
-        .unwrap_or_else(|err| panic!("build upstream websocket request failed: {}", err.message));
-
-        assert_eq!(
-            request
-                .headers()
-                .get("x-oai-attestation")
-                .and_then(|value| value.to_str().ok()),
-            Some("attest-ws")
-        );
-        assert_eq!(
-            request
-                .headers()
-                .get("openai-beta")
-                .and_then(|value| value.to_str().ok()),
-            Some(super::RESPONSES_WEBSOCKETS_BETA_HEADER_VALUE)
-        );
-    }
-
-    #[test]
-    fn websocket_client_metadata_preserves_rewritten_codex_metadata() {
-        let incoming_headers = sample_incoming_headers_with_metadata();
-        let metadata = merge_client_metadata(
-            Some(json!({
-                "x-codex-installation-id": "install-from-rewrite",
-                "source": "rewrite"
-            })),
-            Some(json!({
-                "x-codex-installation-id": "install-from-client",
-                "source": "client",
-                "count": 7,
-                "enabled": true
-            })),
-            &incoming_headers,
-        )
-        .expect("merged metadata");
-
-        assert_eq!(
-            metadata,
-            json!({
-                "x-codex-installation-id": "install-from-rewrite",
-                "source": "rewrite",
-                "count": "7",
-                "enabled": "true",
-                "x-codex-turn-metadata": "turn-meta-1",
-                "x-codex-window-id": "window-1:0",
-                "x-openai-subagent": "review",
-                "x-codex-parent-thread-id": "parent-thread-1"
-            })
-        );
-    }
-
-    #[test]
-    fn websocket_frame_merges_header_metadata_into_client_metadata() {
-        let _guard = crate::test_env_guard();
-        let context = WsRequestContext {
-            api_key: sample_api_key(),
-            incoming_headers: sample_incoming_headers_with_metadata(),
-            prompt_cache_key: None,
-            effective_upstream_base: "https://chatgpt.com/backend-api/codex".to_string(),
-            prefer_raw_errors: false,
-        };
-        let prepared = rewrite_client_frame(
-            r#"{"type":"response.create","model":"gpt-5.4","input":"hello","client_metadata":{"source":"client"}}"#,
-            &context,
-        )
-        .unwrap_or_else(|_| panic!("rewrite websocket frame failed"));
-        let value: serde_json::Value =
-            serde_json::from_str(&prepared.text).expect("parse prepared websocket frame");
-
-        assert_eq!(
-            value["client_metadata"]["x-codex-turn-metadata"],
-            "turn-meta-1"
-        );
-        assert_eq!(value["client_metadata"]["x-codex-window-id"], "window-1:0");
-        assert_eq!(value["client_metadata"]["x-openai-subagent"], "review");
-        assert_eq!(
-            value["client_metadata"]["x-codex-parent-thread-id"],
-            "parent-thread-1"
-        );
-        assert!(value["client_metadata"]["x-codex-installation-id"].is_string());
-    }
-
-    #[test]
-    fn websocket_response_create_keeps_codex_field_snapshot() {
-        let _guard = crate::test_env_guard();
-        let context = WsRequestContext {
-            api_key: sample_api_key(),
-            incoming_headers: sample_incoming_headers_with_metadata(),
-            prompt_cache_key: None,
-            effective_upstream_base: "https://chatgpt.com/backend-api/codex".to_string(),
-            prefer_raw_errors: false,
-        };
-        let prepared = rewrite_client_frame(
-            json!({
-                "type": "response.create",
-                "model": "gpt-5.4",
-                "instructions": "stay",
-                "previous_response_id": "resp_previous",
-                "input": "hello",
-                "tools": [{ "type": "function", "name": "ping", "parameters": { "type": "object", "properties": {} } }],
-                "tool_choice": "auto",
-                "parallel_tool_calls": true,
-                "reasoning": { "effort": "medium" },
-                "store": false,
-                "stream": true,
-                "include": ["reasoning.encrypted_content"],
-                "service_tier": "priority",
-                "prompt_cache_key": "pc_ws_snapshot",
-                "text": { "format": { "type": "text" } },
-                "generate": false,
-                "client_metadata": {
-                    "source": "ws-snapshot",
-                    "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00",
-                    "tracestate": "rojo=00f067aa0ba902b7"
-                },
-                "max_output_tokens": 1024,
-                "metadata": { "client": "third-party" },
-                "temperature": 0.2,
-                "top_p": 0.9,
-                "truncation": "auto",
-                "user": "third-party-user",
-                "unknown_field": true
-            })
-            .to_string()
-            .as_str(),
-            &context,
-        )
-        .unwrap_or_else(|_| panic!("rewrite websocket frame failed"));
-        let value: serde_json::Value =
-            serde_json::from_str(&prepared.text).expect("parse prepared websocket frame");
-        let object = value.as_object().expect("prepared frame object");
-        let keys = object
-            .keys()
-            .map(String::as_str)
-            .collect::<std::collections::BTreeSet<_>>();
-        let expected = [
-            "client_metadata",
-            "generate",
-            "include",
-            "input",
-            "instructions",
-            "model",
-            "parallel_tool_calls",
-            "previous_response_id",
-            "prompt_cache_key",
-            "reasoning",
-            "service_tier",
-            "store",
-            "stream",
-            "text",
-            "tool_choice",
-            "tools",
-            "type",
-        ]
-        .into_iter()
-        .collect::<std::collections::BTreeSet<_>>();
-
-        assert_eq!(keys, expected);
-        assert_eq!(value["type"], "response.create");
-        assert_eq!(value["previous_response_id"], "resp_previous");
-        assert_eq!(value["generate"], false);
-        assert_eq!(value["client_metadata"]["source"], "ws-snapshot");
-        assert_eq!(
-            value["client_metadata"]["traceparent"],
-            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
-        );
-        assert_eq!(
-            value["client_metadata"]["tracestate"],
-            "rojo=00f067aa0ba902b7"
-        );
-        assert_eq!(
-            value["client_metadata"]["x-codex-turn-metadata"],
-            "turn-meta-1"
-        );
-        assert!(object.get("max_output_tokens").is_none());
-        assert!(object.get("metadata").is_none());
-        assert!(object.get("temperature").is_none());
-        assert!(object.get("top_p").is_none());
-        assert!(object.get("truncation").is_none());
-        assert!(object.get("user").is_none());
-        assert!(object.get("unknown_field").is_none());
-    }
-
-    #[test]
-    fn websocket_retry_can_strip_previous_response_id() {
-        let text = json!({
-            "type": "response.create",
-            "model": "gpt-5.4",
-            "previous_response_id": "resp_previous",
-            "input": "follow up"
-        })
-        .to_string();
-
-        let stripped = strip_previous_response_id_from_ws_text(text.as_str())
-            .expect("previous_response_id should be stripped");
-        let value: serde_json::Value =
-            serde_json::from_str(stripped.as_str()).expect("parse stripped frame");
-
-        assert_eq!(value["type"], "response.create");
-        assert!(value.get("previous_response_id").is_none());
-        assert_eq!(value["input"], "follow up");
-    }
-
-    #[test]
-    fn websocket_detects_previous_response_not_found_terminal() {
-        let terminal = inspect_ws_terminal_event(
-            r#"{"type":"response.failed","status":400,"error":{"message":"Previous response with id 'resp_123' not found."}}"#,
-        )
-        .expect("terminal event");
-
-        assert!(is_previous_response_not_found_terminal(&terminal));
-    }
-}
+#[path = "responses_websocket_tests.rs"]
+mod tests;
