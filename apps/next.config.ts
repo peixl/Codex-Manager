@@ -1,3 +1,4 @@
+import path from "node:path";
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
@@ -13,6 +14,9 @@ const nextConfig: NextConfig = {
   devIndicators: false,
   // Tauri 开发态通过 127.0.0.1 加载 Next 资源，显式放行避免 dev 跨源告警。
   allowedDevOrigins: ["127.0.0.1", "[::1]"],
+  turbopack: {
+    root: path.resolve(__dirname),
+  },
   output: 'export',
   // 中文注释：导出静态站点时强制 trailing slash，生成 /xxx/index.html，避免 Tauri 打包后导航丢失。
   trailingSlash: true,

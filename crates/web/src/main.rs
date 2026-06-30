@@ -24,6 +24,8 @@ use tokio::sync::{watch, Mutex};
 use tower_http::services::{ServeDir, ServeFile};
 
 const DEFAULT_AUTHOR_CONTENT_URL: &str = "https://author.qxnm.top/api/public/author-content";
+const API_RPC_ROUTES: [&str; 2] = ["/api/rpc", "/api/rpc/"];
+const API_RUNTIME_ROUTES: [&str; 2] = ["/api/runtime", "/api/runtime/"];
 const WEB_AUTH_COOKIE_NAME: &str = "codexmanager_web_auth";
 
 #[derive(Clone)]
@@ -512,8 +514,10 @@ async fn async_main() {
         missing_ui_html,
     });
 
-    let mut protected_app = Router::new()
-        .route("/api/rpc", post(service_gateway::rpc_proxy))
+    let mut protected_app = API_RPC_ROUTES.iter().fold(Router::new(), |router, path| {
+        router.route(path, post(service_gateway::rpc_proxy))
+    });
+    protected_app = protected_app
         .route(
             "/api/events/usage-refresh",
             get(service_gateway::usage_refresh_events),
@@ -551,7 +555,11 @@ async fn async_main() {
             state.clone(),
             auth::web_auth_middleware,
         ));
-    let app = Router::new()
+    let app = API_RUNTIME_ROUTES
+        .iter()
+        .fold(Router::new(), |router, path| {
+            router.route(path, get(runtime_info))
+        })
         .route("/health", get(service_gateway::gateway_proxy))
         .route("/metrics", get(service_gateway::gateway_proxy))
         .route("/auth/callback", get(service_gateway::gateway_proxy))
@@ -575,7 +583,6 @@ async fn async_main() {
             "/v1internal:countTokens",
             any(service_gateway::gateway_proxy),
         )
-        .route("/api/runtime", get(runtime_info))
         .route("/api/author-content", get(service_gateway::author_content))
         .route("/__auth_status", get(auth::auth_status))
         .route("/__login", get(auth::login_page).post(auth::login_submit))

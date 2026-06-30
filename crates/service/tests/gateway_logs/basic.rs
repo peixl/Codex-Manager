@@ -444,6 +444,7 @@ fn gateway_applies_saved_model_forward_rules_to_codex_responses_request() {
     let dir = new_test_dir("codexmanager-gateway-saved-model-forward-rules");
     let db_path: PathBuf = dir.join("codexmanager.db");
     let _db_guard = EnvGuard::set("CODEXMANAGER_DB_PATH", db_path.to_string_lossy().as_ref());
+    let _model_forward_rules_guard = EnvGuard::set("CODEXMANAGER_MODEL_FORWARD_RULES", "");
 
     let response = serde_json::json!({
         "id": "resp_saved_model_forward_rules",
@@ -565,6 +566,9 @@ fn gateway_applies_migrated_legacy_compact_model_forward_rules() {
     let dir = new_test_dir("codexmanager-gateway-legacy-compact-forward-rules");
     let db_path: PathBuf = dir.join("codexmanager.db");
     let _db_guard = EnvGuard::set("CODEXMANAGER_DB_PATH", db_path.to_string_lossy().as_ref());
+    let _model_forward_rules_guard = EnvGuard::set("CODEXMANAGER_MODEL_FORWARD_RULES", "");
+    let _compact_model_forward_rules_guard =
+        EnvGuard::set("CODEXMANAGER_COMPACT_MODEL_FORWARD_RULES", "");
 
     let response = serde_json::json!({
         "id": "resp_legacy_compact_forward_rules",

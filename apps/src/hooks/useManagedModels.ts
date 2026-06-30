@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
@@ -55,7 +55,7 @@ export function useManagedModels() {
     return false;
   };
 
-  const resolveCodexUserAgent = async (): Promise<string> => {
+  const resolveCodexUserAgent = useCallback(async (): Promise<string> => {
     const cachedUserAgent = codexUserAgentRef.current.trim();
     if (cachedUserAgent.includes("codex_cli_rs/")) {
       return cachedUserAgent;
@@ -69,7 +69,7 @@ export function useManagedModels() {
 
     codexUserAgentRef.current = userAgent;
     return userAgent;
-  };
+  }, [serviceStatus.addr, t]);
 
   const triggerBrowserDownload = (fileName: string, content: string): void => {
     if (typeof document === "undefined") {
@@ -90,41 +90,44 @@ export function useManagedModels() {
     window.setTimeout(() => URL.revokeObjectURL(url), 0);
   };
 
-  const syncCatalogToCodexCache = async (
-    catalog: ManagedModelCatalog | null | undefined,
-    options?: { force?: boolean },
-  ): Promise<string | null> => {
-    if (!catalog) {
-      return null;
-    }
+  const syncCatalogToCodexCache = useCallback(
+    async (
+      catalog: ManagedModelCatalog | null | undefined,
+      options?: { force?: boolean },
+    ): Promise<string | null> => {
+      if (!catalog) {
+        return null;
+      }
 
-    if (!isDesktopRuntime) {
-      return null;
-    }
+      if (!isDesktopRuntime) {
+        return null;
+      }
 
-    if (!isServiceReady) {
-      return t("服务未连接");
-    }
+      if (!isServiceReady) {
+        return t("服务未连接");
+      }
 
-    const models = serializeManagedModelCatalogForCodexCache(catalog.items || []);
+      const models = serializeManagedModelCatalogForCodexCache(catalog.items || []);
 
-    const fingerprint = JSON.stringify(models);
-    if (!options?.force && syncedCatalogFingerprintRef.current === fingerprint) {
-      return null;
-    }
+      const fingerprint = JSON.stringify(models);
+      if (!options?.force && syncedCatalogFingerprintRef.current === fingerprint) {
+        return null;
+      }
 
-    try {
-      const userAgent = await resolveCodexUserAgent();
-      await serviceClient.syncCodexModelsCache({
-        userAgent,
-        models,
-      });
-      syncedCatalogFingerprintRef.current = fingerprint;
-      return null;
-    } catch (error) {
-      return getAppErrorMessage(error);
-    }
-  };
+      try {
+        const userAgent = await resolveCodexUserAgent();
+        await serviceClient.syncCodexModelsCache({
+          userAgent,
+          models,
+        });
+        syncedCatalogFingerprintRef.current = fingerprint;
+        return null;
+      } catch (error) {
+        return getAppErrorMessage(error);
+      }
+    },
+    [isDesktopRuntime, isServiceReady, resolveCodexUserAgent, t],
+  );
 
   const reloadManagedCatalog = async (): Promise<ManagedModelCatalog> => {
     const catalog = await accountClient.listManagedModels(false);
@@ -403,6 +406,7 @@ export function useManagedModels() {
     isServiceReady,
     query.data,
     query.dataUpdatedAt,
+    syncCatalogToCodexCache,
   ]);
 
   return {

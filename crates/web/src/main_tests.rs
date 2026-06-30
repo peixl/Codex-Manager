@@ -146,3 +146,11 @@ async fn runtime_info_reports_web_gateway_capabilities() {
     assert_eq!(payload["canUseBrowserFileImport"], true);
     assert_eq!(payload["canUseBrowserDownloadExport"], true);
 }
+
+#[test]
+fn web_shell_api_routes_accept_trailing_slashes() {
+    assert!(API_RUNTIME_ROUTES.contains(&"/api/runtime"));
+    assert!(API_RUNTIME_ROUTES.contains(&"/api/runtime/"));
+    assert!(API_RPC_ROUTES.contains(&"/api/rpc"));
+    assert!(API_RPC_ROUTES.contains(&"/api/rpc/"));
+}
