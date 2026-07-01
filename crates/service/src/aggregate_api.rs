@@ -1569,6 +1569,23 @@ fn probe_codex_models_endpoint(
     Ok(status_code)
 }
 
+fn probe_http_status(error: &str, marker: &str) -> Option<u16> {
+    error
+        .split(marker)
+        .nth(1)?
+        .split(|ch: char| !ch.is_ascii_digit())
+        .next()
+        .and_then(|value| value.parse::<u16>().ok())
+}
+
+fn should_try_codex_responses_after_models_probe_error(error: &str) -> bool {
+    match probe_http_status(error, "codex models probe http_status=") {
+        Some(404 | 405 | 501) => true,
+        Some(_) => false,
+        None => true,
+    }
+}
+
 fn discover_codex_models_endpoint(
     client: &reqwest::blocking::Client,
     api: &AggregateApi,
@@ -1705,6 +1722,9 @@ fn probe_codex_endpoint(
     let models_err = models_result
         .err()
         .unwrap_or_else(|| "codex models probe failed".to_string());
+    if !should_try_codex_responses_after_models_probe_error(models_err.as_str()) {
+        return Err(models_err);
+    }
     let responses_result = probe_codex_responses_endpoint(client, api, secret);
     if let Ok(code) = responses_result {
         return Ok(code);

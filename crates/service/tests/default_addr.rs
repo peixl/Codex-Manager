@@ -190,6 +190,33 @@ fn listener_bind_addr_maps_loopback_to_all_interfaces_when_enabled() {
     );
 }
 
+#[test]
+fn listener_bind_addr_prefers_runtime_env_over_persisted_mode() {
+    with_bind_mode(
+        Some(codexmanager_service::SERVICE_BIND_MODE_LOOPBACK),
+        || {
+            std::env::set_var("CODEXMANAGER_SERVICE_ADDR", "0.0.0.0:48760");
+            assert_eq!(
+                codexmanager_service::listener_bind_addr("localhost:48760"),
+                "0.0.0.0:48760"
+            );
+            std::env::remove_var("CODEXMANAGER_SERVICE_ADDR");
+        },
+    );
+
+    with_bind_mode(
+        Some(codexmanager_service::SERVICE_BIND_MODE_ALL_INTERFACES),
+        || {
+            std::env::set_var("CODEXMANAGER_SERVICE_ADDR", "localhost:48760");
+            assert_eq!(
+                codexmanager_service::listener_bind_addr("localhost:48760"),
+                "localhost:48760"
+            );
+            std::env::remove_var("CODEXMANAGER_SERVICE_ADDR");
+        },
+    );
+}
+
 /// 函数 `default_web_listener_addr_tracks_service_bind_mode`
 ///
 /// 作者: gaohongshun

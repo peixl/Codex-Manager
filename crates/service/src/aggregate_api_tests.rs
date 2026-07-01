@@ -530,6 +530,120 @@ fn codex_probe_uses_configured_model_without_model_discovery() {
 }
 
 #[test]
+fn codex_probe_falls_back_to_responses_when_models_endpoint_is_missing() {
+    let server = Server::http("127.0.0.1:0").expect("start mock server");
+    let base_url = format!("http://{}", server.server_addr());
+    let (tx, rx) = mpsc::channel();
+    let join = thread::spawn(move || {
+        let request = server
+            .recv_timeout(Duration::from_secs(2))
+            .expect("receive models request")
+            .expect("models request present");
+        tx.send((
+            request.method().as_str().to_string(),
+            request.url().to_string(),
+        ))
+        .expect("send models request");
+        request
+            .respond(Response::from_string("").with_status_code(StatusCode(404)))
+            .expect("respond models request");
+
+        let mut request = server
+            .recv_timeout(Duration::from_secs(2))
+            .expect("receive responses request")
+            .expect("responses request present");
+        let mut body = String::new();
+        request
+            .as_reader()
+            .read_to_string(&mut body)
+            .expect("read request body");
+        tx.send((
+            request.method().as_str().to_string(),
+            request.url().to_string(),
+        ))
+        .expect("send responses request");
+        request
+            .respond(Response::from_string(r#"{"id":"resp_probe"}"#))
+            .expect("respond responses request");
+    });
+
+    let mut api = aggregate_api_with_action(None);
+    api.provider_type = "codex".to_string();
+    api.url = base_url;
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("build client");
+
+    let status = probe_codex_endpoint(&client, &api, "secret").expect("probe succeeds");
+
+    assert_eq!(status, 200);
+    let models = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("captured models request");
+    let responses = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("captured responses request");
+    join.join().expect("join mock server");
+    assert_eq!(models.0, "GET");
+    assert!(models.1.starts_with("/v1/models?client_version="));
+    assert_eq!(responses, ("POST".to_string(), "/v1/responses".to_string()));
+}
+
+#[test]
+fn codex_probe_does_not_fallback_after_models_server_error() {
+    let server = Server::http("127.0.0.1:0").expect("start mock server");
+    let base_url = format!("http://{}", server.server_addr());
+    let (tx, rx) = mpsc::channel();
+    let join = thread::spawn(move || {
+        let request = server
+            .recv_timeout(Duration::from_secs(2))
+            .expect("receive models request")
+            .expect("models request present");
+        tx.send((
+            request.method().as_str().to_string(),
+            request.url().to_string(),
+        ))
+        .expect("send models request");
+        request
+            .respond(Response::from_string("bad gateway").with_status_code(StatusCode(502)))
+            .expect("respond models request");
+
+        let extra_request_seen = server
+            .recv_timeout(Duration::from_millis(300))
+            .expect("wait for unexpected fallback")
+            .is_some();
+        tx.send((
+            "extra".to_string(),
+            if extra_request_seen { "seen" } else { "none" }.to_string(),
+        ))
+        .expect("send extra request status");
+    });
+
+    let mut api = aggregate_api_with_action(None);
+    api.provider_type = "codex".to_string();
+    api.url = base_url;
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("build client");
+
+    let error = probe_codex_endpoint(&client, &api, "secret").expect_err("probe should fail");
+
+    assert!(error.contains("codex models probe http_status=502"));
+    let models = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("captured models request");
+    let extra = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("captured extra request status");
+    join.join().expect("join mock server");
+    assert_eq!(models.0, "GET");
+    assert!(models.1.starts_with("/v1/models?client_version="));
+    assert_eq!(extra, ("extra".to_string(), "none".to_string()));
+}
+
+#[test]
 fn claude_probe_uses_discovered_model_before_fallbacks() {
     let server = Server::http("127.0.0.1:0").expect("start mock server");
     let base_url = format!("http://{}", server.server_addr());

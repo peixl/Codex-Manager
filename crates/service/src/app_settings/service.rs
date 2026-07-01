@@ -139,8 +139,8 @@ fn current_persisted_service_bind_mode() -> Option<String> {
 /// # 返回
 /// 返回函数执行结果
 fn current_effective_service_bind_mode() -> String {
-    current_persisted_service_bind_mode()
-        .or_else(current_env_service_bind_mode)
+    current_env_service_bind_mode()
+        .or_else(current_persisted_service_bind_mode)
         .unwrap_or_else(|| SERVICE_BIND_MODE_LOOPBACK.to_string())
 }
 

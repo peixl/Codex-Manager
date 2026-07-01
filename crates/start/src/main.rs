@@ -327,6 +327,17 @@ fn normalize_connect_addr(raw: &str) -> String {
     }
 }
 
+fn service_bind_addr_from_configured_addr(raw: &str) -> String {
+    let normalized = normalize_addr(raw).unwrap_or_else(|| raw.trim().to_string());
+    let Some((host, _)) = normalized.rsplit_once(':') else {
+        return codexmanager_service::listener_bind_addr(&normalized);
+    };
+    match host {
+        "0.0.0.0" | "::" | "[::]" => normalized,
+        _ => codexmanager_service::listener_bind_addr(&normalized),
+    }
+}
+
 /// 函数 `browser_open_addr`
 ///
 /// 作者: gaohongshun
@@ -603,7 +614,7 @@ fn main() {
     let dir = exe_dir();
     let configured_service_addr = resolve_addr("CODEXMANAGER_SERVICE_ADDR", DEFAULT_SERVICE_ADDR);
     let service_addr = normalize_connect_addr(&configured_service_addr);
-    let service_bind_addr = codexmanager_service::listener_bind_addr(&service_addr);
+    let service_bind_addr = service_bind_addr_from_configured_addr(&configured_service_addr);
     let web_addr = resolve_web_addr();
     let web_open_addr = browser_open_addr(&web_addr);
 
@@ -771,6 +782,18 @@ mod tests {
         assert_eq!(
             normalize_connect_addr("192.168.1.8:48760"),
             "192.168.1.8:48760"
+        );
+    }
+
+    #[test]
+    fn service_bind_addr_preserves_explicit_all_interfaces() {
+        assert_eq!(
+            service_bind_addr_from_configured_addr("0.0.0.0:48760"),
+            "0.0.0.0:48760"
+        );
+        assert_eq!(
+            service_bind_addr_from_configured_addr("[::]:48760"),
+            "[::]:48760"
         );
     }
 
