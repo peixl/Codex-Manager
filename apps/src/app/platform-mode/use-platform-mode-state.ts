@@ -64,7 +64,7 @@ export function usePlatformModePageState(
 ) {
   const queryClient = useQueryClient();
   const serviceStatus = useAppStore((state) => state.serviceStatus);
-  const { mode, canAccessManagementRpc } = useRuntimeCapabilities();
+  const { mode, canAccessManagementRpc, publicOrigin } = useRuntimeCapabilities();
   const isServiceReady = canAccessManagementRpc && serviceStatus.connected;
   const isPageActive = useDesktopPageActive("/platform-mode/");
   const [codexHomeDraft, setCodexHomeDraft] = useState<string | null>(null);
@@ -83,11 +83,12 @@ export function usePlatformModePageState(
   const defaultGatewayBaseUrl = useMemo(() => {
     const origin = resolveGatewayOrigin({
       browserOrigin,
+      publicOrigin,
       runtimeMode: mode,
       serviceAddr: serviceStatus.addr,
     });
     return buildOpenAiGatewayEndpoint(origin);
-  }, [browserOrigin, mode, serviceStatus.addr]);
+  }, [browserOrigin, mode, publicOrigin, serviceStatus.addr]);
 
   const statusQuery = useCodexProfileModeStatus();
   const candidatesQuery = useQuery({

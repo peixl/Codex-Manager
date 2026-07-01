@@ -135,6 +135,7 @@ async fn runtime_info_reports_web_gateway_capabilities() {
 
     assert_eq!(payload["mode"], "web-gateway");
     assert_eq!(payload["rpcBaseUrl"], "/api/rpc");
+    assert!(payload["publicOrigin"].is_null());
     assert_eq!(
         payload["authorContentUrl"],
         "https://author.qxnm.top/api/public/author-content"

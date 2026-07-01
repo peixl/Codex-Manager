@@ -59,6 +59,7 @@ test("normalizeRuntimeCapabilities 为 Web 网关补齐默认能力", () => {
 
   assert.equal(capabilities.mode, "web-gateway");
   assert.equal(capabilities.rpcBaseUrl, "/gateway/rpc");
+  assert.equal(capabilities.publicOrigin, null);
   assert.equal(
     capabilities.authorContentUrl,
     "https://author.qxnm.top/api/public/author-content"
@@ -66,6 +67,18 @@ test("normalizeRuntimeCapabilities 为 Web 网关补齐默认能力", () => {
   assert.equal(capabilities.canManageService, false);
   assert.equal(capabilities.canUseBrowserFileImport, true);
   assert.equal(capabilities.canUseBrowserDownloadExport, true);
+});
+
+test("normalizeRuntimeCapabilities 接受 Web 网关下发的公开 origin", () => {
+  const capabilities = runtime.normalizeRuntimeCapabilities(
+    {
+      mode: "web-gateway",
+      publicOrigin: "http://192.168.12.4:48761/",
+    },
+    "/api/rpc"
+  );
+
+  assert.equal(capabilities.publicOrigin, "http://192.168.12.4:48761");
 });
 
 test("normalizeRuntimeCapabilities 接受 Web 网关下发的同源作者内容路径", () => {
@@ -138,6 +151,7 @@ test("resolveRuntimeCapabilityView 直接复用已探测到的 Web 网关能力"
   const view = runtime.resolveRuntimeCapabilityView(capabilities, false);
 
   assert.equal(view.mode, "web-gateway");
+  assert.equal(view.publicOrigin, null);
   assert.equal(view.isDesktopRuntime, false);
   assert.equal(view.canAccessManagementRpc, true);
   assert.equal(view.canManageService, false);

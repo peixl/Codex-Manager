@@ -6,6 +6,7 @@ const DEFAULT_GATEWAY_ADDR = "localhost:48760";
 
 type ResolveGatewayOriginOptions = {
   browserOrigin?: string | null;
+  publicOrigin?: string | null;
   runtimeMode?: RuntimeMode | string | null;
   serviceAddr?: string | null;
 };
@@ -84,9 +85,16 @@ export function normalizeGatewayPublicOrigin(
 
 export function resolveGatewayOrigin({
   browserOrigin,
+  publicOrigin,
   runtimeMode,
   serviceAddr,
 }: ResolveGatewayOriginOptions): string {
+  const configuredPublicOrigin =
+    runtimeMode === "web-gateway" ? normalizeGatewayPublicOrigin(publicOrigin) : "";
+  if (configuredPublicOrigin) {
+    return configuredPublicOrigin;
+  }
+
   const webOrigin =
     runtimeMode === "web-gateway" ? normalizeGatewayPublicOrigin(browserOrigin) : "";
   if (webOrigin) {

@@ -374,9 +374,11 @@ fn escape_html(text: &str) -> String {
 async fn runtime_info() -> impl IntoResponse {
     let author_content_url = read_env_trim("CODEXMANAGER_AUTHOR_CONTENT_URL")
         .unwrap_or_else(|| DEFAULT_AUTHOR_CONTENT_URL.to_string());
+    let public_origin = read_env_trim("CODEXMANAGER_WEB_PUBLIC_ORIGIN");
     Json(serde_json::json!({
         "mode": "web-gateway",
         "rpcBaseUrl": "/api/rpc",
+        "publicOrigin": public_origin,
         "authorContentUrl": author_content_url,
         "canManageService": false,
         "canSelfUpdate": false,

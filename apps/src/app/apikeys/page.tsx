@@ -193,7 +193,7 @@ function ApiKeyStatCard({
 export default function ApiKeysPage() {
   const { t } = useI18n();
   const queryClient = useQueryClient();
-  const { isDesktopRuntime, mode } = useRuntimeCapabilities();
+  const { isDesktopRuntime, mode, publicOrigin } = useRuntimeCapabilities();
   const { data: session, isLoading: isSessionLoading } = useAppSession();
   const role = resolveSessionRole(session, isSessionLoading, isDesktopRuntime);
   const isAdminMode = isAdminRole(role);
@@ -262,10 +262,11 @@ export default function ApiKeysPage() {
     () =>
       resolveGatewayOrigin({
         browserOrigin,
+        publicOrigin,
         runtimeMode: mode,
         serviceAddr,
       }),
-    [browserOrigin, mode, serviceAddr],
+    [browserOrigin, mode, publicOrigin, serviceAddr],
   );
   const openAiEndpoint = useMemo(
     () => buildOpenAiGatewayEndpoint(gatewayOrigin),
@@ -516,7 +517,8 @@ export default function ApiKeysPage() {
         endpoint: normalizeCodexManagerGatewayEndpoint(serviceAddr, {
           preferPublicOrigin: mode === "web-gateway",
           publicOrigin:
-            typeof window === "undefined" ? null : window.location.origin,
+            publicOrigin ||
+            (typeof window === "undefined" ? null : window.location.origin),
         }),
         apiKey: secret,
         model: key.model || key.modelSlug || null,

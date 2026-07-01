@@ -40,6 +40,18 @@ test("resolveGatewayOrigin 在 Web 网关模式下优先使用当前浏览器 or
   );
 });
 
+test("resolveGatewayOrigin 在 Web 网关模式下优先使用公开 origin", () => {
+  assert.equal(
+    endpoints.resolveGatewayOrigin({
+      browserOrigin: "http://127.0.0.1:48761",
+      publicOrigin: "http://192.168.12.4:48761/",
+      runtimeMode: "web-gateway",
+      serviceAddr: "localhost:48760",
+    }),
+    "http://192.168.12.4:48761",
+  );
+});
+
 test("resolveGatewayOrigin 在桌面模式下使用服务地址并补齐协议", () => {
   assert.equal(
     endpoints.resolveGatewayOrigin({

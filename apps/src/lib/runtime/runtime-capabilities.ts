@@ -26,6 +26,7 @@ export type RuntimeCapabilityView = {
   canOpenLocalDir: boolean;
   canUseBrowserFileImport: boolean;
   canUseBrowserDownloadExport: boolean;
+  publicOrigin: string | null;
   authorContentUrl: string | null;
 };
 
@@ -98,6 +99,25 @@ export function normalizeAuthorContentUrl(
     : "";
 }
 
+function normalizePublicOrigin(value: string | null | undefined): string {
+  const normalized = asString(value);
+  if (!normalized) {
+    return "";
+  }
+
+  try {
+    const url = new URL(normalized);
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      return "";
+    }
+    url.search = "";
+    url.hash = "";
+    return url.toString().replace(/\/$/, "");
+  } catch {
+    return "";
+  }
+}
+
 /**
  * 函数 `normalizeRpcBaseUrl`
  *
@@ -159,6 +179,7 @@ export function buildDesktopRuntimeCapabilities(): RuntimeCapabilities {
   return {
     mode: "desktop-tauri",
     rpcBaseUrl: DEFAULT_WEB_RPC_BASE_URL,
+    publicOrigin: null,
     authorContentUrl: CONFIGURED_AUTHOR_CONTENT_URL,
     canManageService: true,
     canSelfUpdate: true,
@@ -189,6 +210,7 @@ export function buildWebGatewayRuntimeCapabilities(
   return {
     mode: "web-gateway",
     rpcBaseUrl: normalizeRpcBaseUrl(rpcBaseUrl) || DEFAULT_WEB_RPC_BASE_URL,
+    publicOrigin: null,
     authorContentUrl:
       CONFIGURED_WEB_AUTHOR_CONTENT_URL || DEFAULT_WEB_AUTHOR_CONTENT_URL,
     canManageService: false,
@@ -222,6 +244,7 @@ export function buildUnsupportedWebCapabilities(
   return {
     mode: "unsupported-web",
     rpcBaseUrl: normalizeRpcBaseUrl(rpcBaseUrl) || DEFAULT_WEB_RPC_BASE_URL,
+    publicOrigin: null,
     authorContentUrl: CONFIGURED_AUTHOR_CONTENT_URL,
     canManageService: false,
     canSelfUpdate: false,
@@ -266,6 +289,10 @@ export function normalizeRuntimeCapabilities(
     rpcBaseUrl:
       normalizeRpcBaseUrl(asString(source.rpcBaseUrl)) ||
       defaultCapabilities.rpcBaseUrl,
+    publicOrigin:
+      normalizePublicOrigin(asString(source.publicOrigin)) ||
+      defaultCapabilities.publicOrigin ||
+      null,
     authorContentUrl:
       normalizeAuthorContentUrl(asString(source.authorContentUrl)) ||
       defaultCapabilities.authorContentUrl ||
@@ -336,6 +363,7 @@ export function resolveRuntimeCapabilityView(
     canOpenLocalDir: resolvedCapabilities.canOpenLocalDir,
     canUseBrowserFileImport: resolvedCapabilities.canUseBrowserFileImport,
     canUseBrowserDownloadExport: resolvedCapabilities.canUseBrowserDownloadExport,
+    publicOrigin: resolvedCapabilities.publicOrigin || null,
     authorContentUrl: resolvedCapabilities.authorContentUrl || null,
   };
 }
