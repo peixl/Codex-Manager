@@ -23,6 +23,7 @@ pub(crate) fn read_api_key_usage_stats_for_actor(
                 key_id: item.key_id,
                 total_tokens: item.total_tokens,
                 estimated_cost_usd: item.estimated_cost_usd,
+                last_used_at: None,
             })
             .collect();
         return Ok(map_api_key_usage_stats(total_items, today_items));
@@ -52,22 +53,31 @@ pub(crate) fn read_api_key_usage_stats_for_actor(
             key_id: item.key_id,
             total_tokens: item.total_tokens,
             estimated_cost_usd: item.estimated_cost_usd,
+            last_used_at: None,
         })
         .collect();
 
     Ok(map_api_key_usage_stats(total_items, today_items))
 }
 
-fn merge_usage_by_key(items: Vec<ApiKeyTokenUsageSummary>) -> HashMap<String, (i64, f64)> {
-    let mut by_key: HashMap<String, (i64, f64)> = HashMap::new();
+#[derive(Clone, Copy, Default)]
+struct KeyUsageTotals {
+    total_tokens: i64,
+    estimated_cost_usd: f64,
+    last_used_at: Option<i64>,
+}
+
+fn merge_usage_by_key(items: Vec<ApiKeyTokenUsageSummary>) -> HashMap<String, KeyUsageTotals> {
+    let mut by_key: HashMap<String, KeyUsageTotals> = HashMap::new();
     for item in items {
         let key_id = item.key_id.trim().to_string();
         if key_id.is_empty() {
             continue;
         }
-        let entry = by_key.entry(key_id).or_insert((0, 0.0));
-        entry.0 = entry.0.saturating_add(item.total_tokens.max(0));
-        entry.1 += item.estimated_cost_usd.max(0.0);
+        let entry = by_key.entry(key_id).or_default();
+        entry.total_tokens = entry.total_tokens.saturating_add(item.total_tokens.max(0));
+        entry.estimated_cost_usd += item.estimated_cost_usd.max(0.0);
+        entry.last_used_at = entry.last_used_at.max(item.last_used_at);
     }
     by_key
 }
@@ -86,16 +96,15 @@ fn map_api_key_usage_stats(
 
     keys.into_iter()
         .map(|key_id| {
-            let (total_tokens, estimated_cost_usd) =
-                total_by_key.get(&key_id).copied().unwrap_or((0, 0.0));
-            let (today_tokens, today_estimated_cost_usd) =
-                today_by_key.get(&key_id).copied().unwrap_or((0, 0.0));
+            let total = total_by_key.get(&key_id).copied().unwrap_or_default();
+            let today = today_by_key.get(&key_id).copied().unwrap_or_default();
             ApiKeyUsageStatSummary {
                 key_id,
-                today_tokens: today_tokens.max(0),
-                today_estimated_cost_usd: today_estimated_cost_usd.max(0.0),
-                total_tokens: total_tokens.max(0),
-                estimated_cost_usd: estimated_cost_usd.max(0.0),
+                today_tokens: today.total_tokens.max(0),
+                today_estimated_cost_usd: today.estimated_cost_usd.max(0.0),
+                total_tokens: total.total_tokens.max(0),
+                estimated_cost_usd: total.estimated_cost_usd.max(0.0),
+                last_used_at: total.last_used_at,
             }
         })
         .collect()

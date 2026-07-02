@@ -21,6 +21,7 @@ import { ConfirmDialog } from "@/components/modals/confirm-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Progress } from "@/components/ui/progress";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -65,6 +66,7 @@ import {
   buildCcSwitchProviderName,
   normalizeCodexManagerGatewayEndpoint,
 } from "@/lib/utils/ccswitch";
+import { cn } from "@/lib/utils";
 import {
   estimateQuotaLimitUsd,
   formatQuotaLimitUsd,
@@ -148,6 +150,18 @@ function formatCompactTokenAmount(value: number | null | undefined): string {
     });
   }
   return formatCompactNumber(normalized, "0.00", 2, true);
+}
+
+function formatPercent(value: number | null | undefined): string {
+  const normalized =
+    typeof value === "number" && Number.isFinite(value)
+      ? Math.max(0, value)
+      : 0;
+  if (normalized > 0 && normalized < 0.1) return "<0.1%";
+  return `${Math.min(999, normalized).toLocaleString("zh-CN", {
+    minimumFractionDigits: 1,
+    maximumFractionDigits: 1,
+  })}%`;
 }
 
 /**
@@ -347,8 +361,21 @@ export default function ApiKeysPage() {
         },
         {},
       );
+      const lastUsedAtByKey = stats.reduce<Record<string, number>>(
+        (result, item) => {
+          const keyId = String(item.keyId || "").trim();
+          if (!keyId || item.lastUsedAt == null) return result;
+          result[keyId] = Math.max(result[keyId] ?? 0, item.lastUsedAt);
+          return result;
+        },
+        {},
+      );
 
       const totalTokens = Object.values(usageByKey).reduce(
+        (sum, value) => sum + value,
+        0,
+      );
+      const totalTodayTokens = Object.values(todayUsageByKey).reduce(
         (sum, value) => sum + value,
         0,
       );
@@ -356,13 +383,20 @@ export default function ApiKeysPage() {
         (sum, item) => sum + Math.max(0, item.estimatedCostUsd || 0),
         0,
       );
+      const totalTodayCostUsd = stats.reduce(
+        (sum, item) => sum + Math.max(0, item.todayEstimatedCostUsd || 0),
+        0,
+      );
       return {
         usageByKey,
         costByKey,
         todayUsageByKey,
         todayCostByKey,
+        lastUsedAtByKey,
         totalTokens,
+        totalTodayTokens,
         totalCostUsd,
+        totalTodayCostUsd,
       };
     },
     enabled: isUsageQueryEnabled && isPageActive,
@@ -372,6 +406,7 @@ export default function ApiKeysPage() {
   const costByKey = usageOverview?.costByKey || {};
   const todayUsageByKey = usageOverview?.todayUsageByKey || {};
   const todayCostByKey = usageOverview?.todayCostByKey || {};
+  const lastUsedAtByKey = usageOverview?.lastUsedAtByKey || {};
   const showOverviewLoading =
     isServiceReady && isPageActive && isUsageOverviewLoading;
 
@@ -673,7 +708,7 @@ export default function ApiKeysPage() {
 
       <Card className="glass-card overflow-hidden py-0 shadow-sm">
         <CardContent className="p-0">
-          <Table className="min-w-[1160px]">
+          <Table className="min-w-[1240px]">
             <TableHeader>
               <TableRow>
                 <TableHead>{t("密钥 / ID")}</TableHead>
@@ -683,7 +718,7 @@ export default function ApiKeysPage() {
                 <TableHead>{t("轮转策略")}</TableHead>
                 <TableHead>{t("绑定模型")}</TableHead>
                 <TableHead>{t("最近调用")}</TableHead>
-                <TableHead>{t("Token / 金额")}</TableHead>
+                <TableHead className="w-[260px]">{t("Token / 金额")}</TableHead>
                 <TableHead>{t("状态")}</TableHead>
                 <TableHead className="table-sticky-action-head w-[144px] text-center">
                   {t("操作")}
@@ -727,6 +762,9 @@ export default function ApiKeysPage() {
                   const usedCostUsd = costByKey[key.id] ?? 0;
                   const todayUsedTokens = todayUsageByKey[key.id] ?? 0;
                   const todayUsedCostUsd = todayCostByKey[key.id] ?? 0;
+                  const usageLastUsedAt = lastUsedAtByKey[key.id] ?? null;
+                  const displayLastUsedAt = usageLastUsedAt ?? key.lastUsedAt;
+                  const hasTodayUsage = todayUsedTokens > 0 || todayUsedCostUsd > 0;
                   const quotaLimitTokens =
                     typeof key.quotaLimitTokens === "number" &&
                     Number.isFinite(key.quotaLimitTokens) &&
@@ -743,6 +781,30 @@ export default function ApiKeysPage() {
                     quotaLimitTokens === null
                       ? null
                       : estimateQuotaLimitUsd(quotaLimitTokens);
+                  const tokenSharePercent =
+                    usageOverview?.totalTokens
+                      ? (usedTokens / usageOverview.totalTokens) * 100
+                      : 0;
+                  const todayTokenSharePercent =
+                    usageOverview?.totalTodayTokens
+                      ? (todayUsedTokens / usageOverview.totalTodayTokens) * 100
+                      : 0;
+                  const costSharePercent =
+                    usageOverview?.totalCostUsd
+                      ? (usedCostUsd / usageOverview.totalCostUsd) * 100
+                      : 0;
+                  const todayCostSharePercent =
+                    usageOverview?.totalTodayCostUsd
+                      ? (todayUsedCostUsd / usageOverview.totalTodayCostUsd) * 100
+                      : 0;
+                  const quotaUsedPercent =
+                    quotaLimitTokens === null
+                      ? null
+                      : Math.min(100, (usedTokens / quotaLimitTokens) * 100);
+                  const usageProgressPercent = Math.min(
+                    100,
+                    quotaUsedPercent ?? tokenSharePercent,
+                  );
                   const keyOwner = ownerByKeyId.get(key.id);
 
                   return (
@@ -833,40 +895,84 @@ export default function ApiKeysPage() {
                           </span>
                         )}
                       </TableCell>
-                      <TableCell className="text-xs text-muted-foreground">
-                        {formatLocalMinuteFromSeconds(key.lastUsedAt, t("从未调用"))}
+                      <TableCell
+                        className={cn(
+                          "text-xs",
+                          displayLastUsedAt
+                            ? "font-medium text-foreground"
+                            : "text-muted-foreground",
+                        )}
+                      >
+                        {formatLocalMinuteFromSeconds(displayLastUsedAt, t("从未调用"))}
                       </TableCell>
                       <TableCell className="font-mono text-xs">
-                        <div className="space-y-1.5">
-                          <div>
-                            <div className="text-[10px] font-normal text-muted-foreground">
-                              {t("今日")}
+                        <div className="min-w-[230px] space-y-2">
+                          <div
+                            className={cn(
+                              "rounded-md border px-2 py-1.5",
+                              hasTodayUsage
+                                ? "border-amber-500/30 bg-amber-500/10"
+                                : "border-border/60 bg-background/35",
+                            )}
+                          >
+                            <div className="flex items-center justify-between gap-3">
+                              <span className="text-[10px] font-normal text-muted-foreground">
+                                {t("今日")}
+                              </span>
+                              <span
+                                className={cn(
+                                  "text-sm font-semibold tabular-nums",
+                                  hasTodayUsage
+                                    ? "text-amber-700 dark:text-amber-300"
+                                    : "text-foreground",
+                                )}
+                              >
+                                {formatCompactTokenAmount(todayUsedTokens)}
+                              </span>
                             </div>
-                            <div className="text-foreground">
-                              {formatCompactTokenAmount(todayUsedTokens)}
-                              <span className="text-muted-foreground">
-                                {" "}· {formatQuotaLimitUsd(todayUsedCostUsd)}
+                            <div className="mt-0.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[10px] font-normal text-muted-foreground">
+                              <span>{formatQuotaLimitUsd(todayUsedCostUsd)}</span>
+                              <span>
+                                Token {formatPercent(todayTokenSharePercent)} · {t("金额")}{" "}
+                                {formatPercent(todayCostSharePercent)}
                               </span>
                             </div>
                           </div>
                           <div>
-                            <div className="text-[10px] font-normal text-muted-foreground">
-                              {t("累计")}
+                            <div className="flex items-center justify-between gap-3">
+                              <span className="text-[10px] font-normal text-muted-foreground">
+                                {t("累计")}
+                              </span>
+                              <span
+                                className={
+                                  isQuotaExhausted
+                                    ? "text-sm font-semibold text-red-500"
+                                    : "text-sm font-semibold text-foreground"
+                                }
+                              >
+                                {formatCompactTokenAmount(usedTokens)}
+                              </span>
                             </div>
-                            <div
-                              className={
-                                isQuotaExhausted
-                                  ? "font-semibold text-red-500"
-                                  : "text-foreground"
-                              }
-                            >
-                              {formatCompactTokenAmount(usedTokens)}
-                              {quotaLimitTokens !== null ? (
-                                <span className="text-muted-foreground">
-                                  {" "}
-                                  / {formatCompactTokenAmount(quotaLimitTokens)}
-                                </span>
-                              ) : null}
+                            <Progress
+                              value={usageProgressPercent}
+                              className="mt-1"
+                              trackClassName="h-1.5 bg-muted/70"
+                              indicatorClassName={cn(
+                                "bg-primary",
+                                isQuotaExhausted && "bg-red-500",
+                                hasTodayUsage && !isQuotaExhausted && "bg-amber-500",
+                              )}
+                            />
+                            <div className="mt-1 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[10px] font-normal text-muted-foreground">
+                              <span>
+                                {quotaLimitTokens === null
+                                  ? `${t("占比")} ${formatPercent(tokenSharePercent)}`
+                                  : `${t("额度")} ${formatPercent(quotaUsedPercent)}`}
+                              </span>
+                              <span>
+                                {t("金额")} {formatQuotaLimitUsd(usedCostUsd)} ·{" "}
+                                {formatPercent(costSharePercent)}
+                              </span>
                             </div>
                             <div className="text-[10px] font-normal text-muted-foreground">
                               {quotaLimitTokens === null

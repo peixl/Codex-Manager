@@ -272,6 +272,7 @@ fn summaries_for_selected_keys_include_rollups_and_respect_time_ranges() {
     assert_eq!(by_key.len(), 1);
     assert_eq!(by_key[0].key_id, "key-a");
     assert_eq!(by_key[0].total_tokens, 17);
+    assert_eq!(by_key[0].last_used_at, Some(999));
     assert_float_close(by_key[0].estimated_cost_usd, 0.15);
 
     let by_model = storage
@@ -516,15 +517,15 @@ fn api_key_usage_rollups_merge_legacy_and_hourly_without_double_counting() {
         by_key
             .iter()
             .find(|item| item.key_id == "legacy-only")
-            .map(|item| item.total_tokens),
-        Some(15)
+            .map(|item| (item.total_tokens, item.last_used_at)),
+        Some((15, Some(100)))
     );
     assert_eq!(
         by_key
             .iter()
             .find(|item| item.key_id == "hourly-only")
-            .map(|item| item.total_tokens),
-        Some(30)
+            .map(|item| (item.total_tokens, item.last_used_at)),
+        Some((30, Some(7200)))
     );
 
     let by_model = storage

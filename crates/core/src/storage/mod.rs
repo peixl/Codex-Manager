@@ -532,6 +532,7 @@ pub struct ApiKeyTokenUsageSummary {
     pub key_id: String,
     pub total_tokens: i64,
     pub estimated_cost_usd: f64,
+    pub last_used_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default)]

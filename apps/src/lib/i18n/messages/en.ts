@@ -1452,6 +1452,7 @@ export const EN_MESSAGES: MessageCatalog = {
   不限额: "Unlimited",
   已达上限: "Limit reached",
   已花费: "Spent",
+  金额: "Cost",
   "Token / 金额": "Token / Cost",
   赞助: "Sponsors",
   "赞助 / 推荐": "Sponsors / Recommendations",

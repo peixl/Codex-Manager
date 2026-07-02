@@ -118,4 +118,5 @@ export interface ApiKeyUsageStat {
   todayEstimatedCostUsd: number;
   totalTokens: number;
   estimatedCostUsd: number;
+  lastUsedAt: number | null;
 }

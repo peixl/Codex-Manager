@@ -1844,12 +1844,21 @@ fn member_api_key_usage_stats_filter_to_owned_keys() {
     assert_eq!(member_items.len(), 1);
     assert_eq!(member_items[0]["keyId"], key_one);
     assert_eq!(member_items[0]["totalTokens"], 120);
+    assert_eq!(member_items[0]["lastUsedAt"].as_i64(), Some(day_start + 10));
 
     let admin_stats = response_result(handle_request_with_actor(
         rpc_request("apikey/usageStats", serde_json::json!({})),
         RpcActor::system_admin(),
     ));
-    assert_eq!(admin_stats.result["items"].as_array().unwrap().len(), 2);
+    let admin_items = admin_stats.result["items"].as_array().unwrap();
+    assert_eq!(admin_items.len(), 2);
+    assert_eq!(
+        admin_items
+            .iter()
+            .find(|item| item["keyId"] == key_two)
+            .and_then(|item| item["lastUsedAt"].as_i64()),
+        Some(day_start + 20)
+    );
 
     let _ = std::fs::remove_file(db_path);
 }

@@ -1130,6 +1130,7 @@ export function normalizeApiKeyUsageStats(payload: unknown): ApiKeyUsageStat[] {
           0,
           toNullableNumber(current.estimatedCostUsd ?? current.estimated_cost_usd) ?? 0
         ),
+        lastUsedAt: toNullableNumber(current.lastUsedAt ?? current.last_used_at),
       };
     })
     .filter((item): item is ApiKeyUsageStat => Boolean(item));

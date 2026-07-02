@@ -337,6 +337,7 @@ fn api_key_usage_stat_summary_serialization_uses_camel_case() {
         today_estimated_cost_usd: 0.34,
         total_tokens: 123,
         estimated_cost_usd: 4.56,
+        last_used_at: Some(1_700_000_000),
     };
 
     let value = serde_json::to_value(result).expect("serialize api key usage stat summary");
@@ -349,6 +350,7 @@ fn api_key_usage_stat_summary_serialization_uses_camel_case() {
         "todayEstimatedCostUsd",
         "totalTokens",
         "estimatedCostUsd",
+        "lastUsedAt",
     ] {
         assert!(obj.contains_key(key), "missing key: {key}");
     }

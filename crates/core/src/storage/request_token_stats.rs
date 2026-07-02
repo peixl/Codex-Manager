@@ -318,7 +318,8 @@ fn request_token_stats_by_key_sql(
          SELECT
             s.key_id,
             IFNULL(SUM(IFNULL(s.total_tokens, 0)), 0) AS total_tokens,
-            IFNULL(SUM(s.estimated_cost_usd), 0.0) AS estimated_cost_usd
+            IFNULL(SUM(s.estimated_cost_usd), 0.0) AS estimated_cost_usd,
+            MAX(s.last_used_at) AS last_used_at
          FROM combined s
          WHERE s.key_id IS NOT NULL AND TRIM(s.key_id) <> ''{outer_key_filter_clause}
          GROUP BY s.key_id
@@ -335,7 +336,8 @@ fn request_token_stats_by_key_for_user_sql(combined_selects: &str) -> String {
          SELECT
             s.key_id,
             IFNULL(SUM(IFNULL(s.total_tokens, 0)), 0) AS total_tokens,
-            IFNULL(SUM(s.estimated_cost_usd), 0.0) AS estimated_cost_usd
+            IFNULL(SUM(s.estimated_cost_usd), 0.0) AS estimated_cost_usd,
+            MAX(s.last_used_at) AS last_used_at
          FROM combined s
          INNER JOIN api_key_owners owner
             ON owner.key_id = s.key_id
@@ -524,7 +526,8 @@ fn raw_key_usage_select(select_prefix: &str, where_clause: &str, group_by: &str)
             IFNULL(SUM(IFNULL(t.output_tokens, 0)), 0) AS output_tokens,
             IFNULL(SUM(IFNULL(t.reasoning_output_tokens, 0)), 0) AS reasoning_output_tokens,
             IFNULL(SUM({token_total}), 0) AS total_tokens,
-            IFNULL(SUM(IFNULL(t.estimated_cost_usd, 0.0)), 0.0) AS estimated_cost_usd
+            IFNULL(SUM(IFNULL(t.estimated_cost_usd, 0.0)), 0.0) AS estimated_cost_usd,
+            MAX(t.created_at) AS last_used_at
          FROM request_token_stats t
          WHERE {where_clause}
          {group_by}",
@@ -543,7 +546,8 @@ fn hourly_key_usage_select(select_prefix: &str, where_clause: &str, group_by: &s
             IFNULL(SUM(IFNULL(h.output_tokens, 0)), 0) AS output_tokens,
             IFNULL(SUM(IFNULL(h.reasoning_output_tokens, 0)), 0) AS reasoning_output_tokens,
             IFNULL(SUM(IFNULL(h.total_tokens, 0)), 0) AS total_tokens,
-            IFNULL(SUM(IFNULL(h.estimated_cost_usd, 0.0)), 0.0) AS estimated_cost_usd
+            IFNULL(SUM(IFNULL(h.estimated_cost_usd, 0.0)), 0.0) AS estimated_cost_usd,
+            MAX(h.bucket_end) AS last_used_at
          FROM request_token_stat_hourly_rollups h
          WHERE {where_clause}
          {group_by}"
@@ -561,7 +565,8 @@ fn legacy_key_usage_select(select_prefix: &str, where_clause: &str, group_by: &s
             IFNULL(SUM(IFNULL(r.output_tokens, 0)), 0) AS output_tokens,
             IFNULL(SUM(IFNULL(r.reasoning_output_tokens, 0)), 0) AS reasoning_output_tokens,
             IFNULL(SUM(IFNULL(r.total_tokens, 0)), 0) AS total_tokens,
-            IFNULL(SUM(IFNULL(r.estimated_cost_usd, 0.0)), 0.0) AS estimated_cost_usd
+            IFNULL(SUM(IFNULL(r.estimated_cost_usd, 0.0)), 0.0) AS estimated_cost_usd,
+            MAX(r.updated_at) AS last_used_at
          FROM request_token_stat_rollups r
          WHERE {where_clause}
          {group_by}"
@@ -602,6 +607,7 @@ fn map_api_key_token_usage_summary(row: &Row<'_>) -> Result<ApiKeyTokenUsageSumm
         key_id: row.get(0)?,
         total_tokens: row.get(1)?,
         estimated_cost_usd: row.get(2)?,
+        last_used_at: row.get(3)?,
     })
 }
 

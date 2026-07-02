@@ -334,6 +334,7 @@ pub struct ApiKeyUsageStatSummary {
     pub today_estimated_cost_usd: f64,
     pub total_tokens: i64,
     pub estimated_cost_usd: f64,
+    pub last_used_at: Option<i64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
